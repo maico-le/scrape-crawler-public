@@ -30,11 +30,6 @@ on:
         required: false
         type: boolean
         default: true
-      enable_scholar:
-        description: "Bật fallback Google Scholar"
-        required: false
-        type: boolean
-        default: false
       force_rg:
         description: "Đi thẳng ResearchGate (--rg)"
         required: false
@@ -154,7 +149,6 @@ jobs:
           CRAWL_BROWSER: ${{ inputs.browser }}
           ENABLE_PMC: ${{ inputs.enable_pmc }}
           ENABLE_RG: ${{ inputs.enable_rg }}
-          ENABLE_SCHOLAR: ${{ inputs.enable_scholar }}
           FORCE_RG: ${{ inputs.force_rg }}
           UPLOAD_MINIO: ${{ inputs.upload_minio }}
           CURL_WORKERS: ${{ inputs.curl_workers }}

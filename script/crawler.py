@@ -13,14 +13,11 @@ Usage:
     python crawler.py --duplicate-miss r_ --n-start 1 --n-end 20 --no-rg
         -> cao lai obj success + chua upload MinIO + pdf_path khong con tren dia
 
-Module hop nhat (domains + workers + scholar_captcha + crawler + hdl resolver):
+Module hop nhat (domains + workers + crawler + hdl resolver):
     1. DOMAINS           : domain builders / routing
     2. WORKERS           : process_entry + cac ham fetch
-    3. SCHOLAR CAPTCHA   : logger + Gemini key manager + AI agent giai reCAPTCHA Scholar
-    4. HDL RESOLVER      : clone logic resolve_hdl.py (hdl.handle.net -> URL dich)
-    5. CRAWLER           : CLI / main
-
-    python script/crawler.py --captcha-test [--headful]   # test giai captcha Scholar
+    3. HDL RESOLVER      : clone logic resolve_hdl.py (hdl.handle.net -> URL dich)
+    4. CRAWLER           : CLI / main
 """
 import argparse
 import ast
@@ -7140,256 +7137,6 @@ def _normalize_title_text(t: str) -> str:
     return clean_title_for_comparison(t)
 
 
-def _is_scholar_title_match(query_title: str, candidate_title: str, threshold: float = 0.85) -> bool:
-    return is_title_match(query_title, candidate_title, threshold=threshold)
-
-
-def load_scholar_playwright_cookies() -> list[dict]:
-    ck_file = Path(__file__).resolve().parent / "scholar_cookies.json"
-    if not ck_file.exists():
-        return []
-    data = None
-    for _ in range(3):
-        try:
-            data = json.loads(ck_file.read_text(encoding="utf-8"))
-            break
-        except Exception:
-            time.sleep(0.1)
-    if not data:
-        return []
-    try:
-        same_site_map = {"lax": "Lax", "strict": "Strict", "no_restriction": "None", "unspecified": "None"}
-        pw_cookies = []
-        for c in data.get("cookies", []):
-            domain = c.get("domain", ".google.com")
-            pw_cookies.append({
-                "name": c["name"],
-                "value": c["value"],
-                "domain": domain,
-                "path": c.get("path", "/"),
-                "httpOnly": c.get("httpOnly", False),
-                "secure": c.get("secure", False),
-                "sameSite": same_site_map.get(str(c.get("sameSite", "lax")).lower(), "Lax"),
-            })
-        return pw_cookies
-    except Exception:
-        return []
-
-
-def _scholar_search_query(query: str) -> tuple[dict | None, str, float]:
-    """Search Google Scholar via cloakbrowser (Direct IP), returning (result_dict, error_or_blocked, cookie_mtime)."""
-    from urllib.parse import urlencode
-    from bs4 import BeautifulSoup
-    params = {"hl": "vi", "as_sdt": "0,5", "q": query, "btnG": ""}
-    search_url = f"https://scholar.google.com/scholar?{urlencode(params)}"
-    print(f"  [Scholar] Search URL: {search_url}")
-
-    launch_kwargs = {"headless": True, "humanize": True, "geoip": True}
-
-    ck_path = Path(__file__).resolve().parent / "scholar_cookies.json"
-    used_mtime = ck_path.stat().st_mtime if ck_path.exists() else 0.0
-
-    browser = None
-    try:
-        browser = safe_launch(**launch_kwargs)
-        ctx = browser.new_context(
-            no_viewport=True,
-            accept_downloads=True,
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
-        user_cookies = load_scholar_playwright_cookies()
-        if user_cookies:
-            try:
-                ctx.add_cookies(user_cookies)
-            except Exception:
-                pass
-        page = ctx.new_page()
-        page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
-        time.sleep(3)
-        content = page.content()
-        title = (page.title() or "").lower()
-        content_lower = content.lower()
-        if "recaptcha" in content_lower or "unusual traffic" in content_lower or "chứng minh bạn không phải" in content_lower or "chặn" in title:
-            return None, "blocked", used_mtime
-
-        soup = BeautifulSoup(content, "html.parser")
-        items = soup.select(".gs_r.gs_or.gs_scl")
-        if not items:
-            if "không tìm thấy kết quả" in content_lower or "did not match any articles" in content_lower or "no results" in content_lower:
-                return {"items": []}, "", used_mtime
-            return None, "blocked", used_mtime
-
-        results = []
-        for item in items:
-            title_link = item.select_one(".gs_rt a")
-            pdf_link = item.select_one(".gs_or_ggsm a")
-            title_text = item.select_one(".gs_rt")
-            results.append({
-                "title": title_text.text.strip() if title_text else "",
-                "article_url": title_link["href"] if title_link and title_link.has_attr("href") else None,
-                "pdf_url": pdf_link["href"] if pdf_link and pdf_link.has_attr("href") else None,
-            })
-        return {"items": results}, "", used_mtime
-    except Exception as exc:
-        err = str(exc)
-        if any(w in err.lower() for w in ("timeout", "connection", "reset", "refused")):
-            return None, "blocked", used_mtime
-        return None, err, used_mtime
-    finally:
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
-
-
-SCHOLAR_CONSECUTIVE_CAPTCHA_FAILURES = 0
-MAX_CONSECUTIVE_CAPTCHA_FAILURES = 3
-SCHOLAR_DISABLED_DUE_TO_CAPTCHA = False
-SCHOLAR_SKIP_REASON_TEXT = "Bo qua Scholar tier vi giai captcha that bai 3 lan lien tiep"
-
-
-def is_scholar_disabled_due_to_captcha() -> bool:
-    return SCHOLAR_DISABLED_DUE_TO_CAPTCHA
-
-
-def record_captcha_success() -> None:
-    global SCHOLAR_CONSECUTIVE_CAPTCHA_FAILURES
-    SCHOLAR_CONSECUTIVE_CAPTCHA_FAILURES = 0
-
-
-def record_captcha_failure() -> bool:
-    """Ghi nhan 1 lan giai captcha that bai.
-    Tra ve True neu da dat nguong 3 lan va Scholar bi tat."""
-    global SCHOLAR_CONSECUTIVE_CAPTCHA_FAILURES, SCHOLAR_DISABLED_DUE_TO_CAPTCHA
-    SCHOLAR_CONSECUTIVE_CAPTCHA_FAILURES += 1
-    print(f"  [Scholar] Giai captcha that bai {SCHOLAR_CONSECUTIVE_CAPTCHA_FAILURES}/{MAX_CONSECUTIVE_CAPTCHA_FAILURES} lan lien tiep.")
-    if SCHOLAR_CONSECUTIVE_CAPTCHA_FAILURES >= MAX_CONSECUTIVE_CAPTCHA_FAILURES:
-        SCHOLAR_DISABLED_DUE_TO_CAPTCHA = True
-        print(f"  [Scholar] !!! DA THAT BAI GIAI CAPTCHA 3 LAN LIEN TIEP !!!")
-        print(f"  [Scholar] Tu dong bo qua Scholar tier cho tat ca URL tiep theo.")
-        return True
-    return False
-
-
-def scholar_download_fetch(entry: dict) -> tuple[bytes | None, str, str]:
-    """Google Scholar tier fallback:
-    - Chay Direct IP (khong dung proxy).
-    - Query bang Title (hoac DOI neu khong co Title).
-    - Check title khop (normalize HTML + dau cau, so sanh exact/contains + difflib ratio >= 0.88).
-    - Retry neu gap captcha / rate limit.
-    - Neu giai captcha that bai 3 lan lien tiep, tu dong bo qua Scholar tier.
-    - Neu scholar tim thay ket qua khop, luon luu field `scholar_url` vao entry.
-    - Thu download PDF tu link PDF tra ve tren Scholar.
-    """
-    if is_scholar_disabled_due_to_captcha():
-        print(f"  [SCHOLAR SKIPPED] {SCHOLAR_SKIP_REASON_TEXT}")
-        entry["scholar_skip_reason"] = SCHOLAR_SKIP_REASON_TEXT
-        return None, "", SCHOLAR_SKIP_REASON_TEXT
-
-    title = _clean_search_title((entry.get("title") or "").strip())
-    doi = (entry.get("doi") or "").strip()
-    query = title or doi
-    if not query:
-        return None, "", "scholar: missing title and DOI"
-
-    max_attempts = 3
-    res_data = None
-    last_reason = ""
-
-    for attempt in range(1, max_attempts + 1):
-        if is_scholar_disabled_due_to_captcha():
-            print(f"  [SCHOLAR SKIPPED] {SCHOLAR_SKIP_REASON_TEXT}")
-            entry["scholar_skip_reason"] = SCHOLAR_SKIP_REASON_TEXT
-            return None, "", SCHOLAR_SKIP_REASON_TEXT
-
-        print(f"  [Scholar] Attempt {attempt}/{max_attempts} (direct IP)...")
-        res_data, err, used_mtime = _scholar_search_query(query)
-        if res_data is not None:
-            break
-        last_reason = err
-        print(f"  [Scholar] Attempt {attempt} blocked/failed ({err})...")
-        if err == "blocked":
-            try:
-                print("  [Scholar] Bi chan Captcha -> Kich hoat AI Captcha Agent de lay cookie...")
-                agent_ok = solve_scholar_captcha_auto(headless=True)
-                if agent_ok:
-                    record_captcha_success()
-                    print("  [Scholar] Da co cookie hop le moi! Thu lai search...")
-                    continue
-                else:
-                    disabled = record_captcha_failure()
-                    if disabled:
-                        entry["scholar_skip_reason"] = SCHOLAR_SKIP_REASON_TEXT
-                        return None, "", SCHOLAR_SKIP_REASON_TEXT
-            except Exception as e:
-                print(f"  [Scholar] AI Captcha Agent gap loi: {e}")
-                disabled = record_captcha_failure()
-                if disabled:
-                    entry["scholar_skip_reason"] = SCHOLAR_SKIP_REASON_TEXT
-                    return None, "", SCHOLAR_SKIP_REASON_TEXT
-        time.sleep(3)
-
-
-    if res_data is None:
-        return None, "", f"scholar blocked after {max_attempts} attempts: {last_reason}"
-
-    items = res_data.get("items", [])
-    if not items:
-        return None, "", "scholar: no results found"
-
-    # Loc item khop voi title (neu co title)
-    matched_item = None
-    if title:
-        for it in items:
-            it_title = it.get("title") or ""
-            if _is_scholar_title_match(title, it_title):
-                matched_item = it
-                break
-        if not matched_item:
-            cand_titles = [it.get("title", "") for it in items[:3]]
-            print(f"  [Scholar] Results returned but title did not match query:")
-            print(f"            Expected: {title[:75]}")
-            print(f"            Found   : {cand_titles[0][:75] if cand_titles else '(none)'}")
-            return None, "", "scholar: title mismatch"
-    else:
-        matched_item = items[0]
-
-    art_url = matched_item.get("article_url") or ""
-    pdf_cand = matched_item.get("pdf_url") or ""
-    s_url = art_url or pdf_cand or ""
-
-    # Luon luu scholar_url vao entry khi scholar tim duoc bai khop
-    entry["scholar_url"] = s_url
-    if pdf_cand:
-        entry["scholar_pdf_url"] = pdf_cand
-    print(f"  [Scholar] Matched paper -> scholar_url: {s_url}")
-
-    if pdf_cand:
-        print(f"  [Scholar] Downloading PDF candidate: {pdf_cand[:80]}...")
-        cands_to_try = [pdf_cand]
-        m_bs = re.search(r'/bitstreams/([0-9a-f-]{36})/download', pdf_cand, re.I)
-        if m_bs:
-            parts_bs = urlsplit(pdf_cand)
-            cands_to_try.append(f"{parts_bs.scheme}://{parts_bs.netloc}/server/api/core/bitstreams/{m_bs.group(1)}/content")
-        data, used_url, reason = curl_fetch(entry, cands_to_try)
-        if data and is_valid_pdf(data):
-            return data, used_url or pdf_cand, ""
-
-    if art_url and art_url != pdf_cand:
-        netloc = urlsplit(art_url).netloc
-        domain_key, _, _ = route_domain(netloc)
-        if domain_key and domain_key in DOMAIN_BUILDERS:
-            sub_entry = dict(entry, resolve_url=art_url)
-            builder = DOMAIN_BUILDERS[domain_key][1]
-            sub_candidates = builder(sub_entry)
-            if sub_candidates:
-                data, used_url, reason = curl_fetch(sub_entry, sub_candidates)
-                if data and is_valid_pdf(data):
-                    return data, used_url, ""
-
-    return None, s_url, "scholar: PDF not available or download failed"
-
 
 # --------------------------------------------------------------------------- #
 # Fetch: curl_cffi
@@ -11807,10 +11554,9 @@ def maxapress_download_fetch(entry: dict, candidates: list[str] | None = None) -
                 pass
 
 
-def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg: bool = False, force_rg: bool = False, enable_scholar: bool = False) -> tuple[bool, str, str]:
+def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg: bool = False, force_rg: bool = False) -> tuple[bool, str, str]:
     """Return (saved, pdf_path, reason).
     enable_rg=True: RG fallback (fresh context/tab per call).
-    enable_scholar=True: Google Scholar fallback with round-robin proxy.
     """
     doi = (entry.get("doi") or "").strip()
     raw_url = (entry.get("resolve_url") or entry.get("url") or "").strip()
@@ -11861,23 +11607,13 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
                 print(f"  [SAVE] {save_path.name} | {len(p_bytes)/1024:.1f} KB (PMC)")
                 return True, _rel_pdf_path(save_path), ""
         if enable_rg and entry.get("title"):
-            print(f"  -> resolve_url is doi.org, trying ResearchGate (tier ke cuoi)...")
+            print(f"  -> resolve_url is doi.org, trying ResearchGate (tier cuoi)...")
             rg_bytes, rg_url, rg_reason = researchgate_download_fetch(entry)
             if rg_bytes and is_valid_pdf(rg_bytes):
                 save_path.write_bytes(rg_bytes)
                 entry["source"] = "researchgate"
                 print(f"  [SAVE] {save_path.name} | {len(rg_bytes)/1024:.1f} KB (ResearchGate)")
                 return True, _rel_pdf_path(save_path), ""
-        if enable_scholar:
-            print(f"  -> resolve_url is doi.org, trying Google Scholar (tier cuoi)...")
-            s_bytes, s_url, s_reason = scholar_download_fetch(entry)
-            if s_bytes and is_valid_pdf(s_bytes):
-                save_path.write_bytes(s_bytes)
-                entry["source"] = "scholar"
-                print(f"  [SAVE] {save_path.name} | {len(s_bytes)/1024:.1f} KB (Scholar)")
-                return True, _rel_pdf_path(save_path), ""
-            if s_reason:
-                return False, "", s_reason
         return False, "", "doi.org unresolved"
 
     if not resolve_url:
@@ -11888,7 +11624,6 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         tiers = [
             ("PMC", "pmc", enable_pmc and bool(entry.get("title") or doi), pmc_search_download_fetch),
             ("ResearchGate", "researchgate", enable_rg and not force_rg and bool(entry.get("title")), researchgate_download_fetch),
-            ("Google Scholar", "scholar", enable_scholar, scholar_download_fetch),
         ]
         for label, source, enabled, fetch in tiers:
             if not enabled:
@@ -11911,7 +11646,6 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         tiers = [
             ("PMC", "pmc", enable_pmc and bool(entry.get("title") or doi), pmc_search_download_fetch),
             ("ResearchGate", "researchgate", enable_rg and not force_rg and bool(entry.get("title")), researchgate_download_fetch),
-            ("Google Scholar", "scholar", enable_scholar, scholar_download_fetch),
         ]
         for label, source, enabled, fetch in tiers:
             if not enabled:
@@ -11963,23 +11697,13 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
                 print(f"  [SAVE] {save_path.name} | {len(p_bytes)/1024:.1f} KB (PMC)")
                 return True, _rel_pdf_path(save_path), ""
         if enable_rg and entry.get("title"):
-            print(f"  Trying ResearchGate (tier ke cuoi)...")
+            print(f"  Trying ResearchGate (tier cuoi)...")
             rg_bytes, rg_url, rg_reason = researchgate_download_fetch(entry)
             if rg_bytes and is_valid_pdf(rg_bytes):
                 save_path.write_bytes(rg_bytes)
                 entry["source"] = "researchgate"
                 print(f"  [SAVE] {save_path.name} | {len(rg_bytes)/1024:.1f} KB (ResearchGate)")
                 return True, _rel_pdf_path(save_path), ""
-        if enable_scholar:
-            print(f"  Trying Google Scholar (tier cuoi)...")
-            s_bytes, s_url, s_reason = scholar_download_fetch(entry)
-            if s_bytes and is_valid_pdf(s_bytes):
-                save_path.write_bytes(s_bytes)
-                entry["source"] = "scholar"
-                print(f"  [SAVE] {save_path.name} | {len(s_bytes)/1024:.1f} KB (Scholar)")
-                return True, _rel_pdf_path(save_path), ""
-            if s_reason:
-                return False, "", s_reason
         return False, "", f"Domain not supported: {netloc}"
 
     # Cac domain paywall/CF nang (ACS, ScienceDirect, Wiley, OUP, TandF, Sagepub):
@@ -12234,9 +11958,9 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         elif p_reason:
             reason = p_reason
 
-    # Phase 4: ResearchGate fallback (tier ke cuoi, only if enabled)
+    # Phase 4: ResearchGate fallback (tier cuoi, only if enabled)
     if not is_valid_pdf(pdf_bytes) and enable_rg and entry.get("title"):
-        print("  -> Crawler failed, trying ResearchGate fallback (tier ke cuoi)...")
+        print("  -> Crawler failed, trying ResearchGate fallback (tier cuoi)...")
         rg_bytes, rg_url, rg_reason = researchgate_download_fetch(entry)
         if rg_bytes and is_valid_pdf(rg_bytes):
             pdf_bytes = rg_bytes
@@ -12247,19 +11971,6 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         elif rg_reason:
             reason = rg_reason
 
-    # Phase 5: Google Scholar fallback (tier cuoi cung, when enable_scholar)
-    if not is_valid_pdf(pdf_bytes) and enable_scholar:
-        print("  -> Trying Google Scholar fallback (tier cuoi cung)...")
-        s_bytes, s_url, s_reason = scholar_download_fetch(entry)
-        if s_bytes and is_valid_pdf(s_bytes):
-            pdf_bytes = s_bytes
-            pdf_url = s_url or ""
-            reason = ""
-            entry["source"] = "scholar"
-            print(f"  [Scholar] Downloaded from Google Scholar! ({s_url})")
-        elif s_reason:
-            reason = s_reason
-
     if is_valid_pdf(pdf_bytes):
         save_path.write_bytes(pdf_bytes)
         print(f"  [SAVE] {save_path.name} | {len(pdf_bytes)/1024:.1f} KB")
@@ -12267,629 +11978,6 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
 
     return False, "", reason
 
-
-# ===========================================================================
-# 3. SCHOLAR CAPTCHA (logger + Gemini keys + agent)
-# ===========================================================================
-
-# -*- coding: utf-8 -*-
-
-
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-ROOT_DIR = SCRIPT_DIR.parent
-
-# ===========================================================================
-# 1. LOGGER  (Tat ca process ghi vao DUY NHAT captcha_agent/captcha_agent.log)
-# ===========================================================================
-CAPTCHA_DIR = ROOT_DIR / "captcha_agent"
-CAPTCHA_DIR.mkdir(parents=True, exist_ok=True)
-
-LOG_FILE = CAPTCHA_DIR / "captcha_agent.log"
-CAPTCHA_LOG_FILE = LOG_FILE
-
-_logger = None
-
-
-def get_captcha_logger() -> logging.Logger:
-    global _logger
-    if _logger is not None:
-        return _logger
-
-    logger = logging.getLogger("captcha_agent")
-    logger.setLevel(logging.INFO)
-
-    # Tranh duplicate handlers neu import nhieu lan
-    if not logger.handlers:
-        formatter = logging.Formatter(
-            fmt="%(asctime)s [PID %(process)d] [%(levelname)s] %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-
-        # 1. File Handler ghi vao captcha_agent/captcha_agent.log (toi da 15MB, luu 3 backup)
-        try:
-            fh = RotatingFileHandler(
-                str(LOG_FILE),
-                maxBytes=15 * 1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-                delay=False,
-            )
-            fh.setFormatter(formatter)
-            fh.setLevel(logging.INFO)
-            logger.addHandler(fh)
-        except Exception as e:
-            sys.stderr.write(f"Khong the mo log file {LOG_FILE}: {e}\n")
-
-        # 2. Console Handler in ra stdout
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(formatter)
-        sh.setLevel(logging.INFO)
-        logger.addHandler(sh)
-
-    _logger = logger
-    return _logger
-
-
-def log_info(msg: str, *args):
-    get_captcha_logger().info(msg, *args)
-
-
-def log_warning(msg: str, *args):
-    get_captcha_logger().warning(msg, *args)
-
-
-def log_error(msg: str, *args):
-    get_captcha_logger().error(msg, *args)
-
-
-def log_quota_exhausted(key_masked: str, cooldown_s: float):
-    get_captcha_logger().error(
-        "[QUOTA EXHAUSTED / 429] Gemini Key ...%s bi het token/quota hoac bi rate limit! Cooldown %.0fs. Dang chuyen sang key tiep theo...",
-        key_masked,
-        cooldown_s,
-    )
-
-
-def log_all_keys_exhausted(total_keys: int):
-    get_captcha_logger().critical(
-        "[CRITICAL: HET TOKEN TOAN BO] Tat ca %d Gemini API keys deu bi het token / cooldown 429! Vui long dan them key vao captcha_agent/gemini_keys.txt",
-        total_keys,
-    )
-
-# ===========================================================================
-# 2. GEMINI KEY MANAGER  (round-robin, cooldown khi 429/503)
-# ===========================================================================
-log = get_captcha_logger()
-
-# Model mac dinh cua Google AI Studio
-PRIMARY_MODEL = "gemini-flash-latest"
-FALLBACK_MODEL = "gemini-2.5-flash"
-
-class GeminiKeyManager:
-    def __init__(self):
-        self._index = 0
-        self._cooldowns: dict[str, float] = {}  # key -> timestamp duoc phep dung lai
-
-    def load_keys(self) -> list[str]:
-        """Doc danh sach API keys tu file/env moi lan goi (ho tro hot-reload them key ma khong can khoi dong lai)."""
-        keys = []
-        # 1. Tu file TXT (1 key/dong) - uu tien captcha_agent/gemini_keys.txt
-        txt_candidates = [
-            CAPTCHA_DIR / "gemini_keys.txt",
-            ROOT_DIR / "gemini_keys.txt",
-            SCRIPT_DIR / "gemini_keys.txt",
-        ]
-        for tf in txt_candidates:
-            if tf.exists():
-                try:
-                    lines = tf.read_text(encoding="utf-8").splitlines()
-                    for line in lines:
-                        k = line.strip()
-                        if k and not k.startswith("#") and k not in keys:
-                            keys.append(k)
-                except Exception as e:
-                    log.warning("Khong doc duoc %s: %s", tf, e)
-
-        # 2. Tu bien moi truong
-        env_keys = os.environ.get("GEMINI_API_KEYS", "") or os.environ.get("GEMINI_API_KEY", "")
-        if env_keys:
-            for k in env_keys.replace(";", ",").split(","):
-                k = k.strip()
-                if k and k not in keys:
-                    keys.append(k)
-
-        return keys
-
-    def get_keys_status(self) -> list[dict]:
-        """Tra ve danh sach cac key kem trang thai phuc vu TUI monitor."""
-        keys = self.load_keys()
-        now = time.time()
-        res = []
-        for k in keys:
-            cd = self._cooldowns.get(k, 0)
-            is_cd = cd > now
-            res.append({
-                "key_masked": f"...{k[-6:]}" if len(k) >= 6 else k,
-                "full_key": k,
-                "is_cooldown": is_cd,
-                "cooldown_remaining": max(0.0, cd - now),
-            })
-        return res
-
-    def get_active_key(self) -> str | None:
-        """Lay key kha dung ke tiep theo co che Round-Robin (bo qua cac key dang bi cooldown 429)."""
-        keys = self.load_keys()
-        if not keys:
-            log_error("[GeminiAI] Chua co API key nao duoc cau hinh trong gemini_keys.txt!")
-            return None
-
-        now = time.time()
-        # Loc cac key da het cooldown
-        available = [k for k in keys if self._cooldowns.get(k, 0) <= now]
-        if not available:
-            log_all_keys_exhausted(len(keys))
-            # Neu tat ca deu dang cooldown, chon key co thoi gian cho it nhat
-            earliest = min(keys, key=lambda k: self._cooldowns.get(k, 0))
-            wait_s = max(1.0, self._cooldowns.get(earliest, 0) - now)
-            log_warning("Tat ca Gemini keys deu dang cooldown! Cho %.1fs...", wait_s)
-            time.sleep(min(wait_s, 5.0))
-            return earliest
-
-        self._index = (self._index + 1) % len(available)
-        selected = available[self._index]
-        return selected
-
-    def report_rate_limit(self, key: str, cooldown_seconds: float = 60.0):
-        """Danh dau key bi 429 (Resource Exhausted) de tam thoi khong dung trong cooldown_seconds."""
-        self._cooldowns[key] = time.time() + cooldown_seconds
-        log_quota_exhausted(key[-6:], cooldown_seconds)
-
-    def generate_content(self, parts: list[dict], prompt: str, model: str = PRIMARY_MODEL) -> str | None:
-        """Goi Gemini API voi co che tu dong xoay key neu gap loi 429 / het quota."""
-        keys = self.load_keys()
-        if not keys:
-            log_error("Chua co Gemini API Key nao trong captcha_agent/gemini_keys.txt!")
-            return None
-
-        # Content payload
-        content_parts = []
-        for p in parts:
-            content_parts.append(p)
-        content_parts.append({"text": prompt})
-
-        payload = {
-            "contents": [{"parts": content_parts}],
-            "generationConfig": {
-                "temperature": 0.0,
-            },
-        }
-
-        attempts = 0
-        max_attempts = len(keys) * 2
-
-        while attempts < max_attempts:
-            attempts += 1
-            key = self.get_active_key()
-            if not key:
-                break
-
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            try:
-                resp = cffi_requests.post(
-                    url,
-                    json=payload,
-                    headers={"Content-Type": "application/json"},
-                    timeout=25,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    candidates = data.get("candidates", [])
-                    if candidates:
-                        parts_out = candidates[0].get("content", {}).get("parts", [])
-                        if parts_out:
-                            text_out = parts_out[0].get("text", "").strip()
-                            log_info("[GeminiAI] Goi thanh cong model %s (key ...%s)", model, key[-6:])
-                            return text_out
-                    return None
-
-                # Neu bi 429 (Rate limit / Quota)
-                if resp.status_code == 429 or "RESOURCE_EXHAUSTED" in resp.text:
-                    self.report_rate_limit(key, cooldown_seconds=60.0)
-                    continue
-
-                # Neu bi 503 (Spike in demand / High demand) -> cooldown ngan va doi key
-                if resp.status_code == 503 or "UNAVAILABLE" in resp.text:
-                    log_warning("Gemini API qua tai 503 (key ...%s) -> Tam chuyen key tiep theo...", key[-6:])
-                    self.report_rate_limit(key, cooldown_seconds=15.0)
-                    continue
-
-                # Neu model khong ton tai -> thu fallback model
-                if resp.status_code == 404 and model != FALLBACK_MODEL:
-                    log_info("Model %s khong co, thu %s...", model, FALLBACK_MODEL)
-                    return self.generate_content(parts, prompt, model=FALLBACK_MODEL)
-
-                log_warning("Gemini API tra ma %d (key ...%s): %s", resp.status_code, key[-6:], resp.text[:200])
-            except Exception as e:
-                log_warning("Loi goi Gemini API (key ...%s): %s", key[-6:], e)
-                time.sleep(1)
-
-        return None
-
-    def transcribe_audio(self, mp3_bytes: bytes) -> str | None:
-        """Gui file mp3 cho Gemini de nhan dien giong noi (giai reCAPTCHA Audio Challenge)."""
-        b64_audio = base64.b64encode(mp3_bytes).decode("ascii")
-        parts = [
-            {
-                "inline_data": {
-                    "mime_type": "audio/mp3",
-                    "data": b64_audio,
-                }
-            }
-        ]
-        prompt = (
-            "You are a speech transcription expert for reCAPTCHA audio. "
-            "Transcribe ONLY the exact numbers or letters spoken in this audio. "
-            "Output only the characters separated by spaces or as a single sequence. "
-            "Do NOT include any punctuation, explanation, greeting, or quotes."
-        )
-        res = self.generate_content(parts, prompt)
-        if not res:
-            return None
-        # Loc bo cac tu linh tinh neu co, chi giu chu va so
-        clean = re.sub(r"[^\w\s]", "", res).strip()
-        return clean
-
-    def solve_image_tiles(self, image_bytes: bytes, instruction: str, grid_size: int = 3) -> list[int]:
-        """Gui anh luoi 3x3 hoac 4x4 cho Gemini de tim cac o chua doi tuong yeu cau."""
-        b64_img = base64.b64encode(image_bytes).decode("ascii")
-        total_tiles = grid_size * grid_size
-        parts = [
-            {
-                "inline_data": {
-                    "mime_type": "image/png",
-                    "data": b64_img,
-                }
-            }
-        ]
-        prompt = (
-            f"You are solving a reCAPTCHA {grid_size}x{grid_size} image puzzle. "
-            f"Instruction: '{instruction}'. "
-            f"The image is divided into a {grid_size}x{grid_size} grid with tiles numbered 1 to {total_tiles} "
-            f"from left to right, top to bottom (tile 1 is top-left, tile {grid_size} is top-right, etc.). "
-            f"Identify all tiles that contain the requested object. "
-            f"Return ONLY a JSON array of integers for the matching tiles, for example: [1, 4, 7]."
-        )
-        res = self.generate_content(parts, prompt)
-        if not res:
-            return []
-        try:
-            m = re.search(r"\[[0-9,\s]+\]", res)
-            if m:
-                return json.loads(m.group(0))
-        except Exception:
-            pass
-        return []
-
-
-# Singleton instance
-gemini_manager = GeminiKeyManager()
-
-# ===========================================================================
-# 3. SCHOLAR CAPTCHA AGENT
-# ===========================================================================
-CK_FILE = SCRIPT_DIR / "scholar_cookies.json"
-same_site_map = {"lax": "Lax", "strict": "Strict", "no_restriction": "None", "unspecified": "None"}
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-
-
-def transcribe_audio_groq(mp3_bytes: bytes) -> str | None:
-    """Gui file am thanh .mp3 sang Groq Whisper Large v3 Turbo tren LPU (chuyen gia STT so 1)."""
-    import io
-    import requests
-    try:
-        t0 = time.time()
-        files = {
-            "file": ("recaptcha.mp3", io.BytesIO(mp3_bytes), "audio/mp3"),
-        }
-        data = {
-            "model": "whisper-large-v3-turbo",
-            "temperature": "0.0",
-            "response_format": "json",
-            "prompt": "Transcribe the numbers or words spoken in this audio challenge."
-        }
-        headers = {
-            "Authorization": f"Bearer {GROQ_API_KEY}"
-        }
-        res = requests.post(
-            "https://api.groq.com/openai/v1/audio/transcriptions",
-            headers=headers,
-            files=files,
-            data=data,
-            timeout=12
-        )
-        elapsed = time.time() - t0
-        if res.status_code == 200:
-            raw_text = res.json().get("text", "")
-            clean = re.sub(r"[^\w\s]", "", raw_text).strip()
-            log_info("[CaptchaAgent] Groq Whisper nhan dien thanh cong (%.2fs): '%s'", elapsed, clean)
-            return clean
-        else:
-            log_warning("[CaptchaAgent] Groq loi HTTP %d: %s", res.status_code, res.text[:150])
-            return None
-    except Exception as e:
-        log_warning("[CaptchaAgent] Groq exception: %s", e)
-        return None
-
-
-def get_cookies_mtime() -> float:
-    """Lay thoi diem sua doi file cookie gan nhat."""
-    if CK_FILE.exists():
-        try:
-            return CK_FILE.stat().st_mtime
-        except OSError:
-            return 0.0
-    return 0.0
-
-
-def load_raw_cookies() -> list[dict]:
-    if not CK_FILE.exists():
-        return []
-    data = None
-    for _ in range(3):
-        try:
-            data = json.loads(CK_FILE.read_text(encoding="utf-8"))
-            break
-        except Exception:
-            time.sleep(0.1)
-    if not data:
-        return []
-    try:
-        pw_cookies = []
-        for c in data.get("cookies", []):
-            domain = c.get("domain", ".google.com")
-            pw_cookies.append({
-                "name": c["name"],
-                "value": c["value"],
-                "domain": domain,
-                "path": c.get("path", "/"),
-                "httpOnly": c.get("httpOnly", False),
-                "secure": c.get("secure", False),
-                "sameSite": same_site_map.get(str(c.get("sameSite", "lax")).lower(), "Lax"),
-            })
-        return pw_cookies
-    except Exception:
-        return []
-
-
-def _atomic_replace(src: Path | str, dst: Path | str, retries: int = 12, base_delay: float = 0.05) -> None:
-    """os.replace voi retry backoff cho Windows (tranh WinError 5/32 khi AV/indexer/watcher lock file)."""
-    src_str = str(src)
-    dst_str = str(dst)
-    try:
-        for attempt in range(retries):
-            try:
-                os.replace(src_str, dst_str)
-                return
-            except PermissionError:
-                if attempt == retries - 1:
-                    raise
-                time.sleep(min(base_delay * (1.5 ** attempt), 0.5))
-    except Exception:
-        try:
-            os.remove(src_str)
-        except OSError:
-            pass
-        raise
-
-
-def save_cookies(context_cookies: list[dict]) -> None:
-    data = {
-        "url": "https://scholar.google.com",
-        "cookies": context_cookies,
-        "saved_at": time.time(),
-    }
-    tmp_file = CK_FILE.with_name(f"{CK_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    _atomic_replace(tmp_file, CK_FILE)
-    has_ex = any(c.get("name") == "GOOGLE_ABUSE_EXEMPTION" for c in context_cookies)
-    log_info("[CaptchaAgent] Da cap nhat %d cookies vao scholar_cookies.json! (GOOGLE_ABUSE_EXEMPTION: %s)", len(context_cookies), has_ex)
-
-
-def is_page_blocked_by_captcha(page) -> bool:
-    """Kiem tra xem page hien tai co bi Google chan reCAPTCHA / sorry page khong."""
-    try:
-        cur_url = page.url or ""
-        if "sorry/index" in cur_url:
-            return True
-        if page.locator('iframe[src*="recaptcha/api2/anchor"], iframe[title*="reCAPTCHA"]').count() > 0:
-            return True
-        if page.locator('#gs_captcha_c, #recaptcha').count() > 0:
-            return True
-        # Neu khong co ket qua search -> kiem tra noi dung trang
-        if page.locator(".gs_r.gs_or.gs_scl").count() == 0:
-            content = (page.content() or "").lower()
-            if any(w in content for w in ("recaptcha", "unusual traffic", "chứng minh", "rô-bốt", "robot", "lưu lượng bất thường")):
-                return True
-        return False
-    except Exception:
-        return False
-
-
-def _solve_scholar_captcha_auto_raw(headless: bool = True) -> bool:
-    """Agent chay truc tiep Playwright de giai reCAPTCHA Google Scholar, tra ve True neu thanh cong."""
-    log_info("[CaptchaAgent] Khoi dong AI Captcha Agent (Groq Whisper / Gemini API)...")
-    browser = None
-    try:
-        browser = safe_launch(headless=headless, humanize=True, geoip=True)
-        ctx = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            no_viewport=True,
-        )
-        existing = load_raw_cookies()
-        if existing:
-            try:
-                ctx.add_cookies(existing)
-            except Exception:
-                pass
-
-        page = ctx.new_page()
-        test_url = "https://scholar.google.com/scholar?hl=vi&as_sdt=0%2C5&q=Efficacy+of+bacterial+fermented+oilcake+mix&btnG="
-        page.goto(test_url, wait_until="domcontentloaded", timeout=45000)
-        time.sleep(3)
-
-        # Ho tro da vong (Scholar -> sorry/index -> Scholar ket qua)
-        for step in range(1, 4):
-            time.sleep(2)
-            cur_url = page.url or ""
-            blocked = is_page_blocked_by_captcha(page)
-            results_count = page.locator(".gs_r.gs_or.gs_scl").count()
-
-            # Neu khong bi chan va co ket qua hoac da quay ve scholar
-            if not blocked:
-                if results_count == 0:
-                    try:
-                        page.wait_for_selector(".gs_r.gs_or.gs_scl", timeout=8000)
-                        results_count = page.locator(".gs_r.gs_or.gs_scl").count()
-                    except Exception:
-                        pass
-                if results_count > 0 or ("scholar.google.com" in cur_url and "/sorry/" not in cur_url):
-                    log_info("[CaptchaAgent] XAC THUC THANH CONG (Pass captcha, %d ket qua)! URL: %s", results_count, cur_url[:80])
-                    save_cookies(ctx.cookies())
-                    return True
-
-            log_info("[CaptchaAgent] [Vong %d/3] Phat hien challenge tai URL: %s -> Dang xu ly...", step, cur_url[:80])
-
-            # 1. Tim va click anchor iframe (ho tro ca api2 va enterprise recaptcha)
-            anchor_frame = page.frame_locator('iframe[src*="recaptcha/api2/anchor"], iframe[src*="recaptcha/enterprise/anchor"], iframe[title*="reCAPTCHA"]').first
-            anchor = anchor_frame.locator("#recaptcha-anchor, .recaptcha-checkbox").first
-            try:
-                anchor.wait_for(timeout=8000)
-                anchor.click()
-                log_info("[CaptchaAgent] Da click vao o reCAPTCHA checkbox.")
-                time.sleep(3)
-            except Exception as e:
-                log_warning("[CaptchaAgent] Khong click duoc anchor checkbox: %s", e)
-
-            # Check xem da pass ngay chua
-            try:
-                if anchor.get_attribute("aria-checked") == "true":
-                    log_info("[CaptchaAgent] Checkbox da tich xanh ngay!")
-                    time.sleep(3)
-                    if not is_page_blocked_by_captcha(page):
-                        save_cookies(ctx.cookies())
-                        return True
-            except Exception:
-                pass
-
-            # 2. Tim bframe challenge (ho tro ca api2 va enterprise)
-            bframe = page.frame_locator('iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"]').first
-
-            # --- THU AUDIO CHALLENGE TRUOC ---
-            audio_btn = bframe.locator("#recaptcha-audio-button")
-            solved_audio = False
-            try:
-                if audio_btn.is_visible(timeout=5000):
-                    log_info("[CaptchaAgent] Tim thay nut Audio Challenge -> click nghe am thanh...")
-                    audio_btn.click()
-                    time.sleep(3)
-
-                    error_elem = bframe.locator(".rc-audiochallenge-error-message")
-                    if error_elem.is_visible():
-                        log_warning("[CaptchaAgent] Google chan audio challenge: %s", error_elem.inner_text())
-                    else:
-                        download_link = bframe.locator(".rc-audiochallenge-tdownload-link")
-                        audio_source = bframe.locator("#audio-source")
-                        audio_url = ""
-                        if download_link.is_visible():
-                            audio_url = download_link.get_attribute("href") or ""
-                        elif audio_source.count() > 0:
-                            audio_url = audio_source.get_attribute("src") or ""
-
-                        if audio_url:
-                            log_info("[CaptchaAgent] Lay link audio: %s... -> Dang tai am thanh...", audio_url[:60])
-                            audio_resp = cffi_requests.get(audio_url, timeout=20, impersonate="chrome131")
-                            if audio_resp.status_code == 200 and len(audio_resp.content) > 1000:
-                                log_info("[CaptchaAgent] Gui %dB am thanh sang Groq Whisper LPU...", len(audio_resp.content))
-                                transcript = transcribe_audio_groq(audio_resp.content)
-                                if not transcript:
-                                    log_info("[CaptchaAgent] Groq that bai, fallback sang Gemini AI...")
-                                    transcript = gemini_manager.transcribe_audio(audio_resp.content)
-
-                                if transcript:
-                                    log_info("[CaptchaAgent] Ket qua nhan dien: '%s' -> Dien vao form...", transcript)
-                                    response_input = bframe.locator("#audio-response")
-                                    response_input.fill(transcript)
-                                    time.sleep(1)
-                                    verify_btn = bframe.locator("#recaptcha-verify-button")
-                                    try:
-                                        if verify_btn.is_visible() and verify_btn.is_enabled():
-                                            verify_btn.click(timeout=3000)
-                                        else:
-                                            response_input.press("Enter")
-                                    except Exception:
-                                        try:
-                                            response_input.press("Enter")
-                                        except Exception:
-                                            pass
-                                    log_info("[CaptchaAgent] Da click verify, doi 4s de he thong xu ly...")
-                                    time.sleep(4)
-                                    solved_audio = True
-            except Exception as e:
-                log_warning("[CaptchaAgent] Loi xu ly Audio challenge: %s", e)
-
-            # --- THU VISION CHALLENGE (NEU AUDIO FAIL) ---
-            if not solved_audio:
-                try:
-                    img_dialog = bframe.locator(".rc-imageselect-challenge, #rc-imageselect")
-                    if img_dialog.is_visible(timeout=4000):
-                        desc_elem = bframe.locator(".rc-imageselect-desc-wrapper, .rc-imageselect-instructions")
-                        instruction = desc_elem.inner_text() if desc_elem.is_visible() else "select the matching tiles"
-                        log_info("[CaptchaAgent] Thu thach hinh anh: '%s' -> Dang chup anh...", instruction)
-                        screenshot_bytes = img_dialog.screenshot()
-                        if screenshot_bytes:
-                            log_info("[CaptchaAgent] Gui anh luoi sang Gemini Vision AI...")
-                            selected_tiles = gemini_manager.solve_image_tiles(screenshot_bytes, instruction, grid_size=3)
-                            log_info("[CaptchaAgent] Gemini Vision tra ve cac o can click: %s", selected_tiles)
-                            tiles = bframe.locator("td.rc-imageselect-tile")
-                            tile_count = tiles.count()
-                            for idx in selected_tiles:
-                                if 1 <= idx <= tile_count:
-                                    tiles.nth(idx - 1).click()
-                                    time.sleep(0.5)
-
-                            verify_btn = bframe.locator("#recaptcha-verify-button")
-                            verify_btn.click()
-                            time.sleep(4)
-                except Exception as e:
-                    log_warning("[CaptchaAgent] Loi xu ly Vision challenge: %s", e)
-
-        # Kiem tra lan cuoi sau khi chay xong cac vong
-        time.sleep(3)
-        cur_url = page.url or ""
-        results_count = page.locator(".gs_r.gs_or.gs_scl").count()
-        if not is_page_blocked_by_captcha(page) and (results_count > 0 or ("scholar.google.com" in cur_url and "/sorry/" not in cur_url)):
-            log_info("[CaptchaAgent] XAC THUC THANH CONG!")
-            save_cookies(ctx.cookies())
-            return True
-
-        log_error("[CaptchaAgent] Khong the tu dong giai captcha qua headless mode sau 3 vong.")
-        return False
-
-    except Exception as exc:
-        log_error("[CaptchaAgent] Loi ngoai le: %s", exc)
-        return False
-    finally:
-        if browser:
-            try:
-                browser.close()
-            except Exception:
-                pass
-
-
-def solve_scholar_captcha_auto(headless: bool = True, synchronized: bool = False, max_wait_seconds: float = 180.0, failed_cookie_mtime: float = 0.0) -> bool:
-    """Giai reCAPTCHA Google Scholar truc tiep bang AI Agent (khong dung lock)."""
-    return _solve_scholar_captcha_auto_raw(headless=headless)
 
 
 # ===========================================================================
@@ -13502,7 +12590,7 @@ class DoiResolver:
 
 
 def run_one_url(url: str, out_dir: Path, enable_pmc: bool = True, enable_rg: bool = True,
-                force_rg: bool = False, enable_scholar: bool = False) -> tuple[bool, str, str]:
+                force_rg: bool = False) -> tuple[bool, str, str]:
     """Run process_entry (crawler logic) on a single URL, save PDF into out_dir.
 
     Usage:
@@ -13529,7 +12617,7 @@ def run_one_url(url: str, out_dir: Path, enable_pmc: bool = True, enable_rg: boo
             entry["resolve_url"] = new_url
         resolver = res
         saved, pdf_path, reason = process_entry(entry, out_dir, enable_pmc=enable_pmc, enable_rg=enable_rg,
-                                                force_rg=force_rg, enable_scholar=enable_scholar)
+                                                force_rg=force_rg)
     finally:
         if resolver is not None:
             resolver.close()
@@ -13695,8 +12783,6 @@ def main():
                           help="Khong dung tier ResearchGate khi that bai")
     rg_group.add_argument("--rg", action="store_true",
                           help="Bo qua domain tier, di thang ResearchGate (can DOI)")
-    parser.add_argument("--scholar", action="store_true",
-                        help="Kich hoat Google Scholar la tier cuoi cung khi cac tier truoc that bai")
     parser.add_argument("--one", type=str, default=None,
                         help="Test 1 URL qua process_entry (crawler logic), luu PDF vao --out-dir (mac dinh test/)")
     parser.add_argument("--out-dir", type=str, default=None,
@@ -13731,20 +12817,7 @@ def main():
                         help="Key JSON tien do live tren MinIO (vd: _gh_progress/<run_id>/<batch>.json) cho count_gh.py")
     parser.add_argument("--live-json-minio-key", type=str, default="",
                         help="Key snapshot JSON chi tiet tung bai tren MinIO (vd: _gh_live/<run_id>/<batch>.json) de lay giua chung")
-    parser.add_argument("--captcha-test", action="store_true",
-                        help="Test AI Captcha Agent giai reCAPTCHA Google Scholar roi thoat (dung them --headful de xem Chrome)")
-    parser.add_argument("--headful", action="store_true",
-                        help="Voi --captcha-test: mo cua so Chrome")
     args = parser.parse_args()
-
-    if args.captcha_test:
-        keys = gemini_manager.load_keys()
-        print(f"Gemini API keys: {len(keys)}")
-        for i, k in enumerate(keys, 1):
-            print(f"  [{i}] ...{k[-6:]}")
-        ok = solve_scholar_captcha_auto(headless=not args.headful)
-        print(f"KET QUA: {'THANH CONG' if ok else 'THAT BAI'}")
-        return 0 if ok else 1
 
     global ENABLE_PMC_BROWSER
     ENABLE_PMC_BROWSER = bool(args.pmc_browser)
@@ -13759,10 +12832,8 @@ def main():
 
     if args.one:
         out_dir = Path(args.out_dir) if args.out_dir else (BASE_DIR.parent / "test")
-        use_scholar = bool(args.scholar)
         saved, pdf_path, reason = run_one_url(args.one, out_dir, enable_pmc=not args.no_pmc,
-                                              enable_rg=not args.no_rg, force_rg=args.rg,
-                                              enable_scholar=use_scholar)
+                                              enable_rg=not args.no_rg, force_rg=args.rg)
         print(f"URL    : {args.one}")
         print(f"Saved  : {saved}")
         print(f"PDF    : {pdf_path or '-'}")
@@ -14094,16 +13165,10 @@ def main():
         print(f"Ignore mode: {'CRAWL IGNORED (--ignore)' if args.ignore else 'SKIP IGNORED (default)'}")
     print(f"Dry-run    : {args.dry_run}")
     if args.rg:
-        use_scholar = False
         fallback_label = 'FORCE RG (--rg)'
-    elif args.scholar:
-        use_scholar = True
-        fallback_label = 'Google Scholar (Tier cuoi cung)'
     elif args.no_rg:
-        use_scholar = False
         fallback_label = 'Khong dung fallback (Domain only)'
     else:
-        use_scholar = False
         fallback_label = 'ResearchGate (default)'
     print(f"PMC tier   : {'OFF (--no-pmc)' if args.no_pmc else 'ON (truoc RG)'}")
     print(f"Fallback   : {fallback_label}")
@@ -14469,7 +13534,7 @@ def main():
             # Neu ca url va doi deu rong nhung co title -> bo qua DoiResolver de fallback sang PMC/RG/Scholar
             # --rg: bo qua resolve (RG tim bang Title, khong can URL dich) -> thang tier RG
             url = (entry.get("resolve_url") or "").strip()
-            has_search_fallback = bool(title) and (not args.no_pmc or effective_enable_rg or use_scholar)
+            has_search_fallback = bool(title) and (not args.no_pmc or effective_enable_rg)
             if not args.rg and (get_resolver().needs_resolve(url) or (not url and (doi or not has_search_fallback))):
                 res = get_resolver()
                 new_url, tag = res.resolve(url, doi)
@@ -14513,9 +13578,9 @@ def main():
                 entry["proxy_url"] = KOREASCIENCE_PROXY
 
             try:
-                # Chay tuan tu cac tier: Domain / ACS -> PMC (truoc RG) -> ResearchGate (tier ke cuoi) -> Google Scholar (tier cuoi cung neu co --scholar)
+                # Chay tuan tu cac tier: Domain / ACS -> PMC (truoc RG) -> ResearchGate (tier cuoi)
                 saved, pdf_path, reason = process_entry(
-                    entry, pdf_dir, enable_pmc=not args.no_pmc, enable_rg=effective_enable_rg, force_rg=(args.rg and not rg_disabled_by_breaker), enable_scholar=use_scholar
+                    entry, pdf_dir, enable_pmc=not args.no_pmc, enable_rg=effective_enable_rg, force_rg=(args.rg and not rg_disabled_by_breaker)
                 )
                 if saved:
                     entry["status"] = "success"
@@ -14533,22 +13598,12 @@ def main():
                     entry["error_reason"] = reason or "Unknown error"
                     entry["pdf_path"] = ""
                     fail += 1
-                    if use_scholar and is_scholar_disabled_due_to_captcha():
-                        entry["scholar_skip_reason"] = SCHOLAR_SKIP_REASON_TEXT
-                        if SCHOLAR_SKIP_REASON_TEXT not in entry["error_reason"]:
-                            entry["error_reason"] = f"{entry['error_reason']} | {SCHOLAR_SKIP_REASON_TEXT}"
-                        print(f"  [SCHOLAR SKIPPED] {SCHOLAR_SKIP_REASON_TEXT}")
                     print(f"  [ERROR] {entry['error_reason']}")
             except Exception as exc:
                 entry["status"] = "failed"
                 entry["error_reason"] = f"Exception: {str(exc)[:200]}"
                 entry["pdf_path"] = ""
                 fail += 1
-                if use_scholar and is_scholar_disabled_due_to_captcha():
-                    entry["scholar_skip_reason"] = SCHOLAR_SKIP_REASON_TEXT
-                    if SCHOLAR_SKIP_REASON_TEXT not in entry["error_reason"]:
-                        entry["error_reason"] = f"{entry['error_reason']} | {SCHOLAR_SKIP_REASON_TEXT}"
-                    print(f"  [SCHOLAR SKIPPED] {SCHOLAR_SKIP_REASON_TEXT}")
                 print(f"  [ERROR] {entry['error_reason']}")
 
             clean_entry = {k: v for k, v in entry.items() if not k.startswith("_")}

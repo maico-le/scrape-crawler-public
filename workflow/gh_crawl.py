@@ -257,8 +257,6 @@ def main() -> int:
         cmd.append("--rg")
     elif not _env_bool("ENABLE_RG", True):
         cmd.append("--no-rg")
-    if _env_bool("ENABLE_SCHOLAR", False):
-        cmd.append("--scholar")
 
     curl_workers = (os.environ.get("CURL_WORKERS") or "8").strip()
     browser_recycle = (os.environ.get("BROWSER_RECYCLE") or "50").strip()
