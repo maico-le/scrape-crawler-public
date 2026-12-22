@@ -1484,12 +1484,14 @@ def query_unpaywall_pmc(doi: str) -> str | None:
             continue
         pmh = (loc.get("pmh_id") or "")
         landing = (loc.get("url_for_landing_page") or loc.get("url") or "")
-        m = re.search(r"pubmedcentral\.nih\.gov:(\d+)", pmh)
-        if m:
-            return f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{m.group(1)}/"
-        m = re.search(r"(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/(?:PMC)?(\d+)", landing)
-        if m:
-            return f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{m.group(1)}/"
+        pdf_u = (loc.get("url_for_pdf") or "")
+        for text_src in (pmh, landing, pdf_u):
+            m = re.search(r"pubmedcentral\.nih\.gov:(\d+)", text_src, re.I)
+            if m:
+                return f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{m.group(1)}/"
+            m = re.search(r"(?:pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pmc|europepmc\.org)/(?:articles|article)/(?:PMC)?(\d+)", text_src, re.I)
+            if m:
+                return f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{m.group(1)}/"
     return None
 
 
@@ -13565,13 +13567,17 @@ def main():
     parser.add_argument("--browser-recycle", type=int, default=50,
                         help="Tu dong khoi dong lai trinh duyet sau moi N bai dung browser de tranh phinh RAM (mac dinh: 50; 0 = tat)")
     parser.add_argument("--rg-max-blocks", type=int, default=5,
-                        help="Tu dong tat fallback ResearchGate sau N lan 'RG: blocked' lien tiep (mac dinh: 5; 0 = tat)")
+                        help="Tam nghi fallback ResearchGate sau N lan 'RG: blocked' lien tiep (mac dinh: 5; 0 = tat breaker)")
+    parser.add_argument("--rg-cooldown-seconds", type=float, default=180.0,
+                        help="Thoi gian tam nghi RG (giay) khi cham --rg-max-blocks truoc khi tu dong mo lai (mac dinh: 180s; <=0 = tat han batch)")
     parser.add_argument("--max-minutes", type=float, default=0.0,
                         help="Gioi han thoi gian chay (phut) de dung an toan va luu tien do (vd: 320 cho GitHub Actions; 0 = khong gioi han)")
     parser.add_argument("--upload-minio-live", action="store_true",
                         help="Cao xong bai nao day thang PDF len goc bucket MinIO ngay lap tuc (doc 4 bien MINIO_* tu env)")
     parser.add_argument("--delete-local-after-minio", action="store_true",
                         help="Xoa file PDF tam tren dia sau khi da day MinIO thanh cong (dung cho GitHub Actions)")
+    parser.add_argument("--progress-minio-key", type=str, default="",
+                        help="Key JSON tien do live tren MinIO (vd: _gh_progress/<run_id>/<batch>.json) cho count_gh.py")
     parser.add_argument("--captcha-test", action="store_true",
                         help="Test AI Captcha Agent giai reCAPTCHA Google Scholar roi thoat (dung them --headful de xem Chrome)")
     parser.add_argument("--headful", action="store_true",
@@ -14062,6 +14068,49 @@ def main():
     fail = 0
     resolver = None
 
+    progress_minio_key = (args.progress_minio_key or "").strip()
+    progress_minio_enabled = bool(
+        progress_minio_key and _live_minio_ep and _live_minio_ak and _live_minio_sk and _live_minio_bucket
+    )
+    _progress_last_push = 0.0
+
+    def _push_live_progress(force: bool = False) -> None:
+        nonlocal _progress_last_push
+        if not progress_minio_enabled:
+            return
+        now_m = time.monotonic()
+        if not force and (now_m - _progress_last_push) < 15.0:
+            return
+        _progress_last_push = now_m
+        try:
+            stem_p = input_files[0].stem
+            rows_p = results_by_stem.get(stem_p, [])
+            p_ok = sum(1 for r in rows_p if str(r.get("status") or "").lower() == "success")
+            p_fail = sum(1 for r in rows_p if str(r.get("status") or "").lower() == "failed")
+            p_mok = sum(
+                1 for r in rows_p
+                if str(r.get("minio_status") or "").lower() == "success" and str(r.get("minio_url") or "").strip()
+            )
+            payload = {
+                "batch": stem_p,
+                "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                "total": len(to_process),
+                "ok": p_ok,
+                "fail": p_fail,
+                "crawled": p_ok + p_fail,
+                "minio_ok": p_mok,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            s3 = _get_live_s3()
+            s3.put_object(
+                Bucket=_live_minio_bucket,
+                Key=progress_minio_key,
+                Body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                ContentType="application/json",
+            )
+        except Exception:
+            pass
+
     def get_resolver() -> DoiResolver:
         nonlocal resolver
         if resolver is None:
@@ -14195,6 +14244,7 @@ def main():
 
             for ds in list(dirty_stems):
                 save_results(crawler_path_by_stem[ds], results_by_stem[ds])
+            _push_live_progress(force=True)
             remaining_queue = [ent for idx_q, ent in enumerate(to_process) if idx_q not in succeeded_idx]
             print(
                 f"[STAGE A] Xong trong {time.perf_counter() - t_stage_a:.1f}s | "
@@ -14205,6 +14255,9 @@ def main():
 
     rg_consecutive_blocks = 0
     rg_disabled_by_breaker = False
+    rg_cooldown_until = 0.0
+    rg_cooldown_seconds = float(args.rg_cooldown_seconds or 0.0)
+    last_stem_for_rg = ""
     stopped_by_time_limit = False
 
     try:
@@ -14218,6 +14271,19 @@ def main():
                 break
 
             stem = entry.get("_stem") or input_files[0].stem
+            if last_stem_for_rg and stem != last_stem_for_rg:
+                # Sang file batch moi -> reset bo dem RG breaker
+                rg_consecutive_blocks = 0
+                rg_disabled_by_breaker = False
+                rg_cooldown_until = 0.0
+            last_stem_for_rg = stem
+
+            if rg_disabled_by_breaker and rg_cooldown_until > 0 and time.monotonic() >= rg_cooldown_until:
+                rg_disabled_by_breaker = False
+                rg_cooldown_until = 0.0
+                rg_consecutive_blocks = 0
+                print("  [RG CIRCUIT-BREAKER] Het cooldown -> tu dong bat lai tier ResearchGate!")
+
             crawler_path = crawler_path_by_stem[stem]
             pdf_dir = pdf_dir_by_stem[stem]
             results = results_by_stem[stem]
@@ -14320,23 +14386,36 @@ def main():
             clean_entry = {k: v for k, v in entry.items() if not k.startswith("_")}
             upsert(results, clean_entry)
             save_results(crawler_path, results)
+            if i % 5 == 0 or i == len(remaining_queue):
+                _push_live_progress(force=(i == len(remaining_queue)))
 
             # Dinh ky restart shared browser de chong phinh RAM
             maybe_recycle_shared_browsers(args.browser_recycle)
 
             # RG circuit-breaker & rate-limit cooldown
-            if "RG: blocked" in (entry.get("error_reason") or ""):
+            err_reason_now = entry.get("error_reason") or ""
+            if "RG: blocked" in err_reason_now:
                 rg_consecutive_blocks += 1
                 if args.rg_max_blocks > 0 and rg_consecutive_blocks >= args.rg_max_blocks:
                     rg_disabled_by_breaker = True
-                    print(
-                        f"  [RG CIRCUIT-BREAKER] ResearchGate bi block lien tiep {rg_consecutive_blocks} lan "
-                        "-> tu dong tat tier RG cho phan con lai cua batch!"
-                    )
+                    if rg_cooldown_seconds > 0:
+                        rg_cooldown_until = time.monotonic() + rg_cooldown_seconds
+                        print(
+                            f"  [RG CIRCUIT-BREAKER] ResearchGate bi block lien tiep {rg_consecutive_blocks} lan "
+                            f"-> tam nghi tier RG {rg_cooldown_seconds:.0f}s roi tu dong mo lai!"
+                        )
+                    else:
+                        print(
+                            f"  [RG CIRCUIT-BREAKER] ResearchGate bi block lien tiep {rg_consecutive_blocks} lan "
+                            "-> tu dong tat tier RG cho phan con lai cua batch!"
+                        )
                 else:
                     print(f"  [RG] Cooldown 10s ({rg_consecutive_blocks}/{args.rg_max_blocks or 'inf'})...")
                     time.sleep(10)
-            elif args.rg and not rg_disabled_by_breaker and i < len(remaining_queue):
+            elif str(entry.get("source") or "").lower() == "researchgate" or err_reason_now.startswith("RG:"):
+                # RG da chay binh thuong (tai duoc PDF hoac khong co nut download/khong khop title, KHONG bi block)
+                rg_consecutive_blocks = 0
+            if args.rg and not rg_disabled_by_breaker and i < len(remaining_queue):
                 time.sleep(2)
 
     finally:

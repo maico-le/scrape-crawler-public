@@ -272,6 +272,9 @@ def main() -> int:
     ])
     if _env_bool("UPLOAD_MINIO", True):
         cmd.extend(["--upload-minio-live", "--delete-local-after-minio"])
+        gh_run_id = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+        if gh_run_id:
+            cmd.extend(["--progress-minio-key", f"_gh_progress/{gh_run_id}/{batch_name}.json"])
 
     try:
         print(f"[GH Runner] Executing: {' '.join(cmd)}", flush=True)
