@@ -1528,6 +1528,42 @@ def query_europepmc_pmc(doi: str, title: str = "") -> str | None:
     return None
 
 
+def build_candidates_cffi_meta_pdf(entry: dict) -> list[str]:
+    """Dung curl_cffi (chrome131) lay citation_pdf_url / link .pdf chinh (bo qua /suppl/) cho cac site OA nhanh."""
+    url = (entry.get("resolve_url") or "").strip()
+    if not url:
+        return []
+    try:
+        r = cffi_requests.get(url, impersonate="chrome131", timeout=15, allow_redirects=True)
+        if r.status_code != 200:
+            return []
+        if is_valid_pdf(r.content):
+            return [r.url]
+        html = r.text or ""
+        out: list[str] = []
+        for m in re.finditer(
+            r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']|'
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']citation_pdf_url["\']',
+            html,
+            re.I,
+        ):
+            c = (m.group(1) or m.group(2) or "").strip()
+            if c:
+                full = urljoin(r.url, c)
+                if full not in out:
+                    out.append(full)
+        for m in re.finditer(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', html, re.I):
+            c = m.group(1).strip()
+            if "/suppl/" in c.lower() or "suppl_file" in c.lower() or "_app.pdf" in c.lower():
+                continue
+            full = urljoin(r.url, c)
+            if full not in out:
+                out.append(full)
+        return out[:5]
+    except Exception:
+        return []
+
+
 def build_candidates_zenodo(entry: dict) -> list[str]:
     """zenodo.org: CF 403 -> browser. /records/{id} -> extract /files/*.pdf."""
     url = (entry.get("resolve_url") or "").strip()
@@ -4994,6 +5030,23 @@ DOMAIN_BUILDERS = {
     # urn.kb.se -> DiVA record (diva-portal.org geo-block) -> proxy fallback
     "urn.kb.se":               ("urn_kb", build_candidates_urn, False),
     "nbn-resolving.de":        ("nbn_resolving", build_candidates_urn, False),
+    # ---- Batch OA verified in test/ (Stage A curl + CF browser) ----
+    "ajas.info":                 ("ajas", build_candidates_cffi_meta_pdf, False),
+    "www.animbiosci.org":        ("ajas", build_candidates_cffi_meta_pdf, False),
+    "www.int-res.com":           ("int_res", build_candidates_cffi_meta_pdf, False),
+    "int-res.com":               ("int_res", build_candidates_cffi_meta_pdf, False),
+    "www.efsa.europa.eu":        ("efsa", build_candidates_direct_pdf, True),
+    "efsa.europa.eu":            ("efsa", build_candidates_direct_pdf, True),
+    "efsa.onlinelibrary.wiley.com": ("efsa", build_candidates_direct_pdf, True),
+    "chemrxiv.org":              ("chemrxiv", build_candidates_direct_pdf, True),
+    "www.chemrxiv.org":          ("chemrxiv", build_candidates_direct_pdf, True),
+    "www.scielo.cl":             ("scielo_cl", build_candidates_direct_pdf, True),
+    "scielo.cl":                 ("scielo_cl", build_candidates_direct_pdf, True),
+    "smujo.id":                  ("smujo", build_candidates_direct_pdf, True),
+    "www.smujo.id":              ("smujo", build_candidates_direct_pdf, True),
+    "ejournals.epublishing.ekt.gr": ("ekt_gr", build_candidates_direct_pdf, True),
+    "nvlvet.com.ua":             ("nvlvet", build_candidates_direct_pdf, True),
+    "www.nvlvet.com.ua":         ("nvlvet", build_candidates_direct_pdf, True),
     # ---- Batch sheet_5: DSpace 7 repositories ----
     "aaltodoc.aalto.fi":       ("aalto", build_candidates_dspace7_api, False),
     "digital.library.adelaide.edu.au": ("adelaide", build_candidates_dspace7_api, False),
@@ -11007,6 +11060,83 @@ def wiley_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
                 pass
 
 
+def cf_meta_ojs_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
+    """CF Turnstile landing -> extract citation_pdf_url / OJS /article/download/ / PDF links -> fetch in same session.
+    Verified on: chemrxiv.org, www.scielo.cl, smujo.id, ejournals.epublishing.ekt.gr, nvlvet.com.ua.
+    """
+    url = (entry.get("resolve_url") or "").strip()
+    if not url:
+        return None, None, "cf_meta_ojs: no URL"
+    context = None
+    try:
+        browser = get_shared_browser()
+        context = browser.new_context(no_viewport=True)
+        page = context.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+        for _ in range(12):
+            t = (page.title() or "").lower()
+            if t and not t.startswith("loading ") and not any(c in t for c in _CF_CHALLENGE_TITLES):
+                time.sleep(1.0)
+                break
+            _click_cf_turnstile_bbox(page)
+            time.sleep(2.0)
+
+        final_url = page.url or url
+        cands = page.evaluate("""() => {
+            const out = [];
+            const push = (u) => { if (u && typeof u === 'string' && !out.includes(u)) out.push(u); };
+            document.querySelectorAll('meta[name="citation_pdf_url"], meta[name="CITATION_PDF_URL"]').forEach(m => push(m.content));
+            document.querySelectorAll('a[href]').forEach(a => {
+                const h = a.href || '';
+                const t = (a.innerText || '').toLowerCase();
+                const hl = h.toLowerCase();
+                if (hl.includes('/suppl/') || hl.includes('suppl_file')) return;
+                if (hl.includes('.pdf') || hl.includes('/article/download/') || hl.includes('pdfdirect')
+                    || hl.includes('sci_pdf') || hl.includes('format=pdf')
+                    || (t.includes('pdf') && (hl.includes('/article/view/') || hl.includes('/download') || hl.includes('/pdf')))) {
+                    push(h);
+                }
+            });
+            return out;
+        }""") or []
+
+        expanded: list[str] = []
+        for c in cands:
+            full = urljoin(final_url, c)
+            if "/article/view/" in full and re.search(r"/article/view/\d+/\d+", full):
+                dl = full.replace("/article/view/", "/article/download/", 1)
+                if dl not in expanded:
+                    expanded.append(dl)
+            if full not in expanded:
+                expanded.append(full)
+
+        if not expanded:
+            return None, None, "cf_meta_ojs: no PDF links found after CF"
+
+        for cand in expanded[:5]:
+            try:
+                r = context.request.get(cand, timeout=25000, headers={"Referer": final_url})
+                bb = r.body() or b""
+                print(f"  [cf_meta_ojs] HTTP {r.status} | {len(bb)}B | {cand[:80]}", flush=True)
+                if r.status == 200 and is_valid_pdf(bb):
+                    return bb, cand, ""
+            except Exception:
+                pass
+            dl = _inpage_blob_download(page, cand, filename="paper.pdf", fetch_timeout_ms=15000, log_prefix="cf_meta_ojs")
+            if dl and is_valid_pdf(dl):
+                return dl, cand, ""
+        return None, None, "cf_meta_ojs: PDF download failed"
+    except Exception as exc:
+        return None, None, f"cf_meta_ojs: {str(exc)[:60]}"
+    finally:
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
+
+
 def epfl_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
     """infoscience.epfl.ch: DSpace 7 SPA rate-limits curl (HTTP 429); resolve /record/{id} ->
     /entities/publication/{uuid} in CloakBrowser then query /server/api/core/items/{uuid}/bundles."""
@@ -12035,9 +12165,18 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
     elif domain_key in ("journals.sagepub.com", "sagepub.com"):
         print("  -> Sagepub: proxy + CF clearance -> /doi/pdf/...")
         pdf_bytes, pdf_url, reason = sagepub_download_fetch(entry, candidates)
-    elif domain_key in ("onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com"):
-        print("  -> Wiley: CF Turnstile landing -> /doi/pdfdirect/...")
+    elif domain_key in ("onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com", "www.efsa.europa.eu", "efsa.europa.eu", "efsa.onlinelibrary.wiley.com"):
+        print("  -> Wiley / EFSA: CF Turnstile landing -> /doi/pdfdirect/...")
         pdf_bytes, pdf_url, reason = wiley_download_fetch(entry)
+    elif domain_key in (
+        "chemrxiv.org", "www.chemrxiv.org",
+        "www.scielo.cl", "scielo.cl",
+        "smujo.id", "www.smujo.id",
+        "ejournals.epublishing.ekt.gr",
+        "nvlvet.com.ua", "www.nvlvet.com.ua",
+    ):
+        print(f"  -> {domain_key}: CloakBrowser CF -> citation_pdf_url / OJS download...")
+        pdf_bytes, pdf_url, reason = cf_meta_ojs_download_fetch(entry)
     elif domain_key in ("link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org"):
         print(f"  -> {domain_key}: CloakBrowser CF/challenge -> PDF response/request...")
         pdf_bytes, pdf_url, reason = cf_file_download_fetch(entry, candidates)
@@ -12077,7 +12216,7 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         print("  -> Sciendo / ReferenceGlobal: browser expect_download fallback...")
         pdf_bytes, pdf_url, reason = sciendo_download_fetch(entry)
 
-    if not is_valid_pdf(pdf_bytes) and "repo.nii.ac.jp" not in domain_key and domain_key not in ("art.torvergata.it", "hub.hku.hk", "link.springer.com", "mdpi.com", "academic.oup.com", "pjps.pk", "spgykj.com", "chndoi.org", "omicsonline.org", "preprints.org", "joavm.kazerun.iau.ir", "pmc.ncbi.nlm.nih.gov", "iris.unipa.it", "arts.units.it", "arpi.unipi.it", "uwspace.uwaterloo.ca", "research.tue.nl", "gupea.ub.gu.se", "mediatum.ub.tum.de", "theses.fr", "repository.rice.edu", "dukespace.lib.duke.edu", "zenodo.org", "macau.uni-kiel.de", "digitalcommons.wayne.edu", "scholarcommons.sc.edu", "publications.rwth-aachen.de", "www.vdu.lt", "orbit.dtu.dk", "nbn-resolving.org", "deepblue.lib.umich.edu", "hal.archives-ouvertes.fr", "hal.science", "ricerca.uniba.it", "library.ndsu.edu", "portal.findresearcher.sdu.dk", "research.rug.nl", "www.tdx.cat", "research.aalto.fi", "repositorio.unicamp.br", "s-space.snu.ac.kr", "digital.csic.es", "vet-erinar.vet.bg.ac.rs", "cer.ihtm.bg.ac.rs", "aspace.agrif.bg.ac.rs", "researchoutput.csu.edu.au", "research-information.bris.ac.uk", "scholars.cityu.edu.hk", "research.manchester.ac.uk", "research.ed.ac.uk", "www.research.ed.ac.uk", "papers.ssrn.com", "www.ssrn.com", "journals.sagepub.com", "sagepub.com", "onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com", "link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org", "bmj.com", "bmjopen.bmj.com", "journal.csj.jp", "www.journal.csj.jp", "infoscience.epfl.ch", "sciencedirect.com", "www.sciencedirect.com", "tesidottorato.depositolegale.it", "openpub.fmach.it", "www.researchgate.net", "researchgate.net", "maxapress.com", "www.maxapress.com"):
+    if not is_valid_pdf(pdf_bytes) and "repo.nii.ac.jp" not in domain_key and domain_key not in ("art.torvergata.it", "hub.hku.hk", "link.springer.com", "mdpi.com", "academic.oup.com", "pjps.pk", "spgykj.com", "chndoi.org", "omicsonline.org", "preprints.org", "joavm.kazerun.iau.ir", "pmc.ncbi.nlm.nih.gov", "iris.unipa.it", "arts.units.it", "arpi.unipi.it", "uwspace.uwaterloo.ca", "research.tue.nl", "gupea.ub.gu.se", "mediatum.ub.tum.de", "theses.fr", "repository.rice.edu", "dukespace.lib.duke.edu", "zenodo.org", "macau.uni-kiel.de", "digitalcommons.wayne.edu", "scholarcommons.sc.edu", "publications.rwth-aachen.de", "www.vdu.lt", "orbit.dtu.dk", "nbn-resolving.org", "deepblue.lib.umich.edu", "hal.archives-ouvertes.fr", "hal.science", "ricerca.uniba.it", "library.ndsu.edu", "portal.findresearcher.sdu.dk", "research.rug.nl", "www.tdx.cat", "research.aalto.fi", "repositorio.unicamp.br", "s-space.snu.ac.kr", "digital.csic.es", "vet-erinar.vet.bg.ac.rs", "cer.ihtm.bg.ac.rs", "aspace.agrif.bg.ac.rs", "researchoutput.csu.edu.au", "research-information.bris.ac.uk", "scholars.cityu.edu.hk", "research.manchester.ac.uk", "research.ed.ac.uk", "www.research.ed.ac.uk", "papers.ssrn.com", "www.ssrn.com", "journals.sagepub.com", "sagepub.com", "onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com", "www.efsa.europa.eu", "efsa.europa.eu", "efsa.onlinelibrary.wiley.com", "chemrxiv.org", "www.chemrxiv.org", "www.scielo.cl", "scielo.cl", "smujo.id", "www.smujo.id", "ejournals.epublishing.ekt.gr", "nvlvet.com.ua", "www.nvlvet.com.ua", "link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org", "bmj.com", "bmjopen.bmj.com", "journal.csj.jp", "www.journal.csj.jp", "infoscience.epfl.ch", "sciencedirect.com", "www.sciencedirect.com", "tesidottorato.depositolegale.it", "openpub.fmach.it", "www.researchgate.net", "researchgate.net", "maxapress.com", "www.maxapress.com"):
         if not skip_p1:
             print("  -> Phase 1 failed, switching to Phase 2 (cloakbrowser)...")
         pdf_bytes, pdf_url, reason = cloakbrowser_fetch(entry, candidates, proxy_url=proxy_url)
@@ -12899,6 +13038,12 @@ _SPECIAL_HANDLER_DOMAINS: set[str] = {
     "papers.ssrn.com", "www.ssrn.com",
     "journals.sagepub.com", "sagepub.com",
     "onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com",
+    "www.efsa.europa.eu", "efsa.europa.eu", "efsa.onlinelibrary.wiley.com",
+    "chemrxiv.org", "www.chemrxiv.org",
+    "www.scielo.cl", "scielo.cl",
+    "smujo.id", "www.smujo.id",
+    "ejournals.epublishing.ekt.gr",
+    "nvlvet.com.ua", "www.nvlvet.com.ua",
     "link.aps.org", "journals.aps.org",
     "jamanetwork.com", "opg.optica.org",
     "journal.csj.jp", "www.journal.csj.jp",
@@ -13021,22 +13166,22 @@ def remove_ignored_from_manual(entry: dict) -> bool:
 
 
 def load_skip_keys(skip_ignored: bool = True, no_upload: bool = False) -> set[str]:
-    """Cac key (doi -> id -> resolve_url) da xu ly xong.
-    - Neu no_upload=False (mac dinh): doc tu script/output/auto/ + script/output/manual/.
-    - Neu no_upload=True: doc tu script/output/crawler/ (chi lay success) + script/output/manual/.
-    - Neu skip_ignored=False: khong skip cac entry 'ignored' (de cao thu).
+    """Cac key (id + entry_key) da xu ly xong trong crawler/, upload/, manual/ (va auto/ neu co).
+    - Mac dinh: skip moi bai da success (crawler/minio/db/manual) VA bai ignore/ignored trong manual/.
+    - Bai failed van KHONG bi skip -> mac dinh se cao lai failed + cao bai moi (none).
+    - Neu skip_ignored=False (--ignore): khong skip cac entry 'ignore'/'ignored' (de cao thu).
     """
     keys = set()
-    first_dir = OUT_BASE / ("crawler" if no_upload else "auto")
-    dirs = [first_dir, OUT_BASE / "manual"]
+    dirs = [OUT_BASE / "crawler", OUT_BASE / "manual"]
+    if not no_upload:
+        dirs.extend([OUT_BASE / "upload", OUT_BASE / "auto"])
 
     for d in dirs:
         if not d.exists():
             continue
-        is_crawler_dir = (d.name == "crawler")
         for p in d.glob("*.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
             if not isinstance(data, list):
@@ -13045,26 +13190,32 @@ def load_skip_keys(skip_ignored: bool = True, no_upload: bool = False) -> set[st
                 if not isinstance(o, dict):
                     continue
                 st = (o.get("status") or "").strip().lower()
-                if is_crawler_dir:
-                    # Folder crawler/: chi lay cac obj da success
-                    if st != "success":
+                mst = (o.get("manual_status") or "").strip().lower()
+                minio_ok = (
+                    (o.get("minio_status") or "").strip().lower() == "success"
+                    and bool((o.get("minio_url") or "").strip())
+                )
+                db_ok = (o.get("db_status") or "").strip().lower() == "success" or o.get("db") is True
+                is_ignored = st in ("ignore", "ignored") or mst in ("ignore", "ignored")
+                is_ok = (st == "success") or (mst == "success") or minio_ok or db_ok
+
+                if is_ignored:
+                    if not skip_ignored:
                         continue
-                else:
-                    # Folder auto/ hoac manual/: skip failed va rong
-                    if st in ("failed", ""):
-                        continue
-                    # Neu khong muon skip ignored thi bo qua
-                    if not skip_ignored and st == "ignored":
-                        continue
-                # Kiem tra theo id (fallback doi/resolve_url khi thieu id)
-                k = (o.get("id") or "").strip() or entry_key(o)
-                if k:
-                    keys.add(k)
+                elif not is_ok:
+                    continue
+
+                iid = (o.get("id") or "").strip()
+                if iid:
+                    keys.add(iid)
+                ek = entry_key(o)
+                if ek:
+                    keys.add(ek)
     return keys
 
 
 def load_global_none_index() -> tuple[set[str], set[str], set[str], set[str], dict[str, int]]:
-    """Quet toan bo tat ca cac file JSON trong output/crawler, output/auto, output/manual.
+    """Quet toan bo tat ca cac file JSON trong crawler/, upload/, manual/ (va auto/ neu co).
     Dung cho mode --none: gom toan bo cac entry da tung xuat hien (du success, failed, ignored...).
     Tra ve: (global_ids, global_dois, global_urls, global_keys, source_counts)
     """
@@ -13072,16 +13223,16 @@ def load_global_none_index() -> tuple[set[str], set[str], set[str], set[str], di
     global_dois: set[str] = set()
     global_urls: set[str] = set()
     global_keys: set[str] = set()
-    source_counts: dict[str, int] = {"crawler": 0, "auto": 0, "manual": 0}
+    source_counts: dict[str, int] = {"crawler": 0, "upload": 0, "manual": 0, "auto": 0}
 
-    for source_name in ("crawler", "auto", "manual"):
+    for source_name in ("crawler", "upload", "manual", "auto"):
         folder = OUT_BASE / source_name
         if not folder.is_dir():
             continue
         cnt = 0
         for p in sorted(folder.glob("*.json")):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
             if not isinstance(data, list):
@@ -13380,7 +13531,6 @@ def run_one_url(url: str, out_dir: Path, enable_pmc: bool = True, enable_rg: boo
         saved, pdf_path, reason = process_entry(entry, out_dir, enable_pmc=enable_pmc, enable_rg=enable_rg,
                                                 force_rg=force_rg, enable_scholar=enable_scholar)
     finally:
-        _push_live_progress(force=True)
         if resolver is not None:
             resolver.close()
         close_shared_browsers()
@@ -13523,8 +13673,8 @@ def main():
     parser.add_argument("--input", type=str, default=None, help="Input JSON path")
     parser.add_argument("--name", type=str, default=None,
                         help="Tien to file trong resolve/ (vi du: --name s_ se tu dong quet s_1.json, s_2.json... theo thu tu so)")
-    parser.add_argument("--none", type=str, default=None,
-                        help="Tien to file trong resolve/ (vi du: --none s_ hoac --none raw_) de tim va cao cac obj chua tung xuat hien o bat ky dau trong crawler/, auto/, va manual/")
+    parser.add_argument("--none", nargs="?", const="", default=None,
+                        help="Chi cao cac obj chua tung xuat hien trong crawler/, upload/, manual/ (status=none; bo qua ca failed, success, ignore). Dung kem --input / --name, hoac truyen truc tiep tien to: --none data_")
     parser.add_argument("--duplicate-miss", type=str, default=None,
                         help="Tien to file trong resolve/ (vi du: --duplicate-miss r_). Cao lai cac obj status success "
                              "nhung chua upload MinIO va pdf_path khong con ton tai tren dia (da xoa pdf).")
@@ -13619,17 +13769,20 @@ def main():
         print(f"Reason : {reason or '-'}")
         return 0 if saved else 1
 
-    if args.none and args.duplicate_miss:
+    is_none_mode = args.none is not None
+    none_prefix = args.none.strip() if isinstance(args.none, str) and args.none.strip() else None
+
+    if is_none_mode and args.duplicate_miss:
         parser.error("--none va --duplicate-miss khong dung chung")
-    if not args.one and not args.input and not args.name and not args.none and not args.duplicate_miss:
-        parser.error("One of --input, --name, --none, --duplicate-miss, or --one is required")
+    if not args.one and not args.input and not args.name and not none_prefix and not args.duplicate_miss:
+        parser.error("One of --input, --name, --none <prefix>, --duplicate-miss, or --one is required")
 
     resolve_dir = OUT_BASE / "resolve"
     start_num = args.n_start if args.n_start is not None else args.start
     end_num = args.n_end
 
-    if args.none or args.name or args.duplicate_miss:
-        pattern = args.none or args.duplicate_miss or args.name
+    if none_prefix or args.name or args.duplicate_miss:
+        pattern = none_prefix or args.duplicate_miss or args.name
         matched_files = find_resolve_files_by_name(resolve_dir, pattern, start_num=start_num, end_num=end_num)
         if not matched_files:
             range_info = []
@@ -13675,7 +13828,7 @@ def main():
     to_process = []
     skipped_by_index = 0
     skipped_by_filter = 0
-    force_reprocess = args.index > 1 and not (args.name or args.none or args.duplicate_miss)
+    force_reprocess = args.index > 1 and not (args.name or is_none_mode or args.duplicate_miss)
 
     # Filter prefix
     passed_domains, failed_domains, unhandled_domains = set(), set(), set()
@@ -13685,14 +13838,14 @@ def main():
         filter_prefix = args.filter.strip() if isinstance(args.filter, str) else ""
         if not filter_prefix:
             first_stem = input_files[0].stem
-            guessed_prefix = (first_stem if not (args.name or args.none or args.duplicate_miss) else (args.none or args.duplicate_miss or args.name)).split("_")[0].lower()
+            guessed_prefix = (first_stem if not (args.name or none_prefix or args.duplicate_miss) else (none_prefix or args.duplicate_miss or args.name)).split("_")[0].lower()
             if (BASE_DIR.parent / "test" / guessed_prefix).is_dir():
                 filter_prefix = guessed_prefix
         passed_domains, failed_domains, unhandled_domains = load_domain_status(prefix=filter_prefix)
 
     skip_keys = load_skip_keys(skip_ignored=not args.ignore, no_upload=args.no_upload)
 
-    if args.none:
+    if is_none_mode:
         global_ids, global_dois, global_urls, global_keys, source_counts = load_global_none_index()
         seen_in_batch_ids: set[str] = set()
         seen_in_batch_dois: set[str] = set()
@@ -13739,8 +13892,8 @@ def main():
         total_entries_count += len(entries)
         file_to_process = []
 
-        if args.none:
-            # Mode --none: Tim cac obj chua tung xuat hien o bat ky dau trong crawler/, auto/, manual/
+        if is_none_mode:
+            # Mode --none: Tim cac obj chua tung xuat hien o bat ky dau trong crawler/, upload/, manual/
             # Cac obj da ton tai (du success, failed, ignored) thi coi nhu da qua xu ly -> bo qua!
             for i, e in enumerate(entries, 1):
                 iid = (e.get("id") or "").strip()
@@ -13824,8 +13977,9 @@ def main():
                 if not args.name and args.index > 1 and i < args.index:
                     skipped_by_index += 1
                     continue
-                k = (e.get("id") or "").strip() or entry_key(e)
-                if k and k in skip_keys:
+                k_id = (e.get("id") or "").strip()
+                k_ek = entry_key(e)
+                if (k_id and k_id in skip_keys) or (k_ek and k_ek in skip_keys):
                     total_skipped_from_source += 1
                     if not force_reprocess:
                         continue
@@ -13853,7 +14007,7 @@ def main():
 
         to_process.extend(file_to_process)
 
-    if (args.name or args.none or args.duplicate_miss) and args.index > 1:
+    if (args.name or is_none_mode or args.duplicate_miss) and args.index > 1:
         if args.index <= len(to_process):
             skipped_by_index = args.index - 1
             to_process = to_process[args.index - 1:]
@@ -13877,16 +14031,17 @@ def main():
             f" | other: {prio_counts.get(2, 0)} | figshare: {prio_counts.get(3, 0)}"
         )
 
-    source_label = "crawler/ (success) + manual/" if args.no_upload else "auto/ + manual/"
-    if args.none:
+    source_label = "crawler/ (success) + manual/" if args.no_upload else "crawler/ + upload/ + manual/"
+    if is_none_mode:
         start_txt = f", --n-start {start_num}" if start_num is not None else ""
         end_txt = f", --n-end {end_num}" if end_num is not None else ""
         file_range_txt = f"{input_files[0].name} -> {input_files[-1].name}" if len(input_files) > 1 else input_files[0].name
-        print(f"Mode       : None scan (--none '{args.none}'{start_txt}{end_txt})")
+        none_src = none_prefix or args.name or input_files[0].name
+        print(f"Mode       : None scan (--none '{none_src}'{start_txt}{end_txt})")
         print(f"Files      : {len(input_files)} files ({file_range_txt})")
-        print(f"Sources    : crawler={source_counts['crawler']} auto={source_counts['auto']} manual={source_counts['manual']}")
+        print(f"Sources    : crawler={source_counts['crawler']} upload={source_counts['upload']} manual={source_counts['manual']}")
         print(f"In resolve : {total_entries_count} entries across {len(input_files)} files")
-        print(f"Already in : {total_already_crawled} entries (da ton tai trong crawler/auto/manual)")
+        print(f"Already in : {total_already_crawled} entries (da ton tai trong crawler/upload/manual)")
         print(f"Uncrawled  : {len(to_process)} entries chua tung xuat hien o bat ky dau (none)")
         if none_by_file:
             print("Breakdown  :")
@@ -13934,7 +14089,7 @@ def main():
         print("Frontiers  : ONLY frontiersin.org / 10.3389/ (--frontiersin)")
     if (args.filter is not None or args.frontiersin) and skipped_by_filter:
         print(f"Filter skip: {skipped_by_filter} entries (filtered out)")
-    if not args.none and not args.duplicate_miss:
+    if not is_none_mode and not args.duplicate_miss:
         print(f"Skip source: {source_label}")
         print(f"Ignore mode: {'CRAWL IGNORED (--ignore)' if args.ignore else 'SKIP IGNORED (default)'}")
     print(f"Dry-run    : {args.dry_run}")
@@ -13971,7 +14126,7 @@ def main():
         return 0
 
     if not to_process:
-        msg = "Nothing to process (all entries already exist in crawler/, auto/, or manual/)" if args.none else "Nothing to process (all success)"
+        msg = "Nothing to process (all entries already exist in crawler/, upload/, or manual/)" if is_none_mode else "Nothing to process (all success)"
         print(msg)
         return 0
 
