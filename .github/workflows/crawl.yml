@@ -1,0 +1,184 @@
+name: Crawl PDFs (Public Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batches:
+        description: "Tên batch gửi kèm theo job_id (vd: data_1 hoặc data_1,data_2)"
+        required: true
+        type: string
+        default: "data_1"
+      job_id:
+        description: "ID job động do dispatch.py tạo (chứa JSON đã lọc bài chưa cào/failed)"
+        required: true
+        type: string
+      browser:
+        description: "Trình duyệt dùng để cào"
+        required: false
+        type: choice
+        default: "cloakbrowser"
+        options:
+          - cloakbrowser
+          - camoufox
+      enable_pmc:
+        description: "Bật fallback PMC"
+        required: false
+        type: boolean
+        default: true
+      enable_rg:
+        description: "Bật fallback ResearchGate (mặc định bật)"
+        required: false
+        type: boolean
+        default: true
+      enable_scholar:
+        description: "Bật fallback Google Scholar"
+        required: false
+        type: boolean
+        default: false
+      force_rg:
+        description: "Đi thẳng ResearchGate (--rg)"
+        required: false
+        type: boolean
+        default: false
+      upload_minio:
+        description: "Đẩy PDF lên MinIO (mặc định bật, dùng 4 secrets MINIO_*)"
+        required: false
+        type: boolean
+        default: true
+      curl_workers:
+        description: "Số luồng song song cho Stage A HTTP/curl (mặc định 8)"
+        required: false
+        type: string
+        default: "8"
+      max_minutes:
+        description: "Giới hạn phút chạy an toàn trước khi dừng lưu Artifact (mặc định 320)"
+        required: false
+        type: string
+        default: "320"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      batches: ${{ steps.expand.outputs.batches }}
+    steps:
+      - name: Expand batch specification
+        id: expand
+        env:
+          RAW_BATCHES: ${{ inputs.batches }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          raw = (os.environ.get("RAW_BATCHES") or "").strip()
+          items = []
+          for part in [p.strip() for p in raw.split(",") if p.strip()]:
+              part = part.removesuffix(".json")
+              m = re.match(r"^(.+?)(\d+)\.\.(\d+)$", part)
+              if m:
+                  prefix, a, b = m.group(1), int(m.group(2)), int(m.group(3))
+                  step = 1 if b >= a else -1
+                  for n in range(a, b + step, step):
+                      items.append(f"{prefix}{n}")
+              else:
+                  items.append(part)
+
+          # Deduplicate preserving order; cap to 20 parallel jobs per dispatch
+          seen = set()
+          unique = []
+          for x in items:
+              if x and x not in seen:
+                  seen.add(x)
+                  unique.append(x)
+
+          if not unique:
+              raise SystemExit("No valid batch names provided in 'batches' input.")
+          if len(unique) > 20:
+              raise SystemExit(f"Too many batches in one dispatch ({len(unique)} > 20). Split into multiple dispatches.")
+
+          print("Expanded batches:", unique)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"batches={json.dumps(unique)}\n")
+          PY
+
+  crawl:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        batch: ${{ fromJson(needs.prepare.outputs.batches) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip & browser binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/cloakbrowser
+            ~/.cache/ms-playwright
+            ~/.cache/camoufox
+          key: ${{ runner.os }}-crawler-${{ inputs.browser }}-py311-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-crawler-${{ inputs.browser }}-py311-
+
+      - name: Install Python dependencies & browser
+        env:
+          CRAWL_BROWSER: ${{ inputs.browser }}
+        run: |
+          python -m pip install --upgrade pip --quiet
+          pip install --quiet -r requirements.txt
+          if [ "$CRAWL_BROWSER" = "camoufox" ]; then
+            pip install --quiet "camoufox[geoip]==0.5.9"
+            python -m playwright install --with-deps firefox || python -m playwright install firefox
+            python -m camoufox fetch
+          else
+            python -m playwright install --with-deps chromium || python -m playwright install chromium
+            python -c "import cloakbrowser; cloakbrowser.ensure_binary()"
+          fi
+
+      - name: Run crawler for batch ${{ matrix.batch }}
+        env:
+          BATCH_NAME: ${{ matrix.batch }}
+          JOB_ID: ${{ inputs.job_id }}
+          CRAWL_BROWSER: ${{ inputs.browser }}
+          ENABLE_PMC: ${{ inputs.enable_pmc }}
+          ENABLE_RG: ${{ inputs.enable_rg }}
+          ENABLE_SCHOLAR: ${{ inputs.enable_scholar }}
+          FORCE_RG: ${{ inputs.force_rg }}
+          UPLOAD_MINIO: ${{ inputs.upload_minio }}
+          CURL_WORKERS: ${{ inputs.curl_workers }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          BROWSER_RECYCLE: "50"
+          RG_MAX_BLOCKS: "5"
+          MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
+          MINIO_ACCESS_KEY: ${{ secrets.MINIO_ACCESS_KEY }}
+          MINIO_SECRET_KEY: ${{ secrets.MINIO_SECRET_KEY }}
+          MINIO_BUCKET: ${{ secrets.MINIO_BUCKET }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          RG_COOKIES_JSON: ${{ secrets.RG_COOKIES_JSON }}
+          PYTHONUNBUFFERED: "1"
+          PYTHONUTF8: "1"
+        run: python workflow/gh_crawl.py
+
+      - name: Upload crawler JSON & PDFs as Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crawl-${{ matrix.batch }}-run-${{ github.run_id }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            crawler/${{ matrix.batch }}.json
+            upload/${{ matrix.batch }}.json
+            pdf/${{ matrix.batch }}/**
