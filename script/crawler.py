@@ -13568,6 +13568,10 @@ def main():
                         help="Tu dong tat fallback ResearchGate sau N lan 'RG: blocked' lien tiep (mac dinh: 5; 0 = tat)")
     parser.add_argument("--max-minutes", type=float, default=0.0,
                         help="Gioi han thoi gian chay (phut) de dung an toan va luu tien do (vd: 320 cho GitHub Actions; 0 = khong gioi han)")
+    parser.add_argument("--upload-minio-live", action="store_true",
+                        help="Cao xong bai nao day thang PDF len goc bucket MinIO ngay lap tuc (doc 4 bien MINIO_* tu env)")
+    parser.add_argument("--delete-local-after-minio", action="store_true",
+                        help="Xoa file PDF tam tren dia sau khi da day MinIO thanh cong (dung cho GitHub Actions)")
     parser.add_argument("--captcha-test", action="store_true",
                         help="Test AI Captcha Agent giai reCAPTCHA Google Scholar roi thoat (dung them --headful de xem Chrome)")
     parser.add_argument("--headful", action="store_true",
@@ -13964,6 +13968,94 @@ def main():
 
     from urllib.parse import urlsplit
 
+    live_minio_enabled = bool(args.upload_minio_live)
+    delete_after_minio = bool(args.delete_local_after_minio)
+    _live_s3_tls = threading.local()
+    _live_minio_ep = (os.environ.get("MINIO_ENDPOINT") or "").strip().rstrip("/")
+    _live_minio_ak = (os.environ.get("MINIO_ACCESS_KEY") or "").strip()
+    _live_minio_sk = (os.environ.get("MINIO_SECRET_KEY") or "").strip()
+    _live_minio_bucket = (os.environ.get("MINIO_BUCKET") or "").strip()
+
+    if live_minio_enabled and not (_live_minio_ep and _live_minio_ak and _live_minio_sk and _live_minio_bucket):
+        print("[WARN] --upload-minio-live bat nhung thieu MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY/BUCKET -> tat live upload.")
+        live_minio_enabled = False
+
+    def _get_live_s3():
+        cli = getattr(_live_s3_tls, "s3", None)
+        if cli is not None:
+            return cli
+        import boto3
+        from botocore.config import Config
+        cli = boto3.client(
+            "s3",
+            endpoint_url=_live_minio_ep,
+            aws_access_key_id=_live_minio_ak,
+            aws_secret_access_key=_live_minio_sk,
+            config=Config(
+                connect_timeout=15,
+                read_timeout=60,
+                retries={"max_attempts": 3},
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+            ),
+        )
+        try:
+            handlers = list(cli.meta.events._emitter._handlers.prefix_search("needs-retry.s3"))
+            for h in handlers:
+                if "S3RegionRedirector" in type(getattr(h, "__self__", None)).__name__:
+                    cli.meta.events.unregister("needs-retry.s3", handler=h)
+        except Exception:
+            pass
+        _live_s3_tls.s3 = cli
+        return cli
+
+    def _live_minio_upload(ent: dict, rel_pdf: str) -> None:
+        if not live_minio_enabled or not rel_pdf:
+            return
+        if str(ent.get("minio_status") or "").lower() == "success" and str(ent.get("minio_url") or "").strip():
+            return
+        pdf_file = Path(rel_pdf) if Path(rel_pdf).is_absolute() else (OUT_BASE / rel_pdf)
+        if not pdf_file.is_file() or pdf_file.stat().st_size <= 0:
+            return
+        base = pdf_file.stem
+        rid_m = str(ent.get("id") or "").strip()
+        doi_m = str(ent.get("doi") or "").strip()
+        if rid_m and base == rid_m and doi_m:
+            s_doi = re.sub(r'[<>:"/\\|?*#%\s]', "_", doi_m).strip(" ._") or "unknown"
+            key = f"{s_doi}__{rid_m[:8]}.pdf"
+        else:
+            s_base = re.sub(r'[<>:"/\\|?*#%\s]', "_", base).strip(" ._") or "unknown"
+            key = f"{s_base}.pdf"
+        murl = f"{_live_minio_ep}/{_live_minio_bucket}/{key}"
+        try:
+            s3 = _get_live_s3()
+            exists = False
+            try:
+                s3.head_object(Bucket=_live_minio_bucket, Key=key)
+                exists = True
+            except Exception:
+                exists = False
+            if not exists:
+                with open(pdf_file, "rb") as fh:
+                    s3.put_object(Bucket=_live_minio_bucket, Key=key, Body=fh, ContentType="application/pdf")
+            ent["minio_status"] = "success"
+            ent["minio_url"] = murl
+            ent["minio_error"] = ""
+            ent["db_status"] = "pending"
+            ent["db_error"] = ""
+            ent["status_call_api"] = "minio_only"
+            print(f"  [MINIO LIVE OK] {murl}", flush=True)
+            if delete_after_minio:
+                try:
+                    pdf_file.unlink(missing_ok=True)
+                    ent["pdf_path"] = ""
+                except OSError:
+                    pass
+        except Exception as exc:
+            ent["minio_status"] = "failed"
+            ent["minio_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+            print(f"  [MINIO LIVE FAIL] {pdf_file.name}: {ent['minio_error']}", flush=True)
+
     start = time.perf_counter()
     max_seconds = max(0.0, float(args.max_minutes or 0.0) * 60.0)
     ok = 0
@@ -14077,6 +14169,7 @@ def main():
                     ent["pdf_path"] = rel_pdf
                     if src_name and src_name != "exists" and not ent.get("source"):
                         ent["source"] = src_name
+                    _live_minio_upload(ent, rel_pdf)
                     clean_ent = {k: v for k, v in ent.items() if not k.startswith("_")}
                     with stage_a_lock:
                         succeeded_idx.add(idx_q)
@@ -14198,6 +14291,7 @@ def main():
                     if str(entry.get("source") or "").lower() == "researchgate":
                         rg_consecutive_blocks = 0
                     print(f"  [OK] PDF: {pdf_path}")
+                    _live_minio_upload(entry, pdf_path)
                     clean_entry = {k: v for k, v in entry.items() if not k.startswith("_")}
                     remove_ignored_from_manual(clean_entry)
                 else:

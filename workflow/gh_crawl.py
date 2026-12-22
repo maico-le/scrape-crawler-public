@@ -150,6 +150,7 @@ def _upload_results_to_minio(batch_name: str) -> tuple[int, int]:
             continue
         if str(row.get("minio_status") or "").lower() == "success" and str(row.get("minio_url") or "").strip():
             row.setdefault("db_status", "pending")
+            uploaded += 1
             continue
         rel_pdf = str(row.get("pdf_path") or "").strip()
         if not rel_pdf:
@@ -269,6 +270,8 @@ def main() -> int:
         "--rg-max-blocks", rg_max_blocks,
         "--max-minutes", max_minutes,
     ])
+    if _env_bool("UPLOAD_MINIO", True):
+        cmd.extend(["--upload-minio-live", "--delete-local-after-minio"])
 
     try:
         print(f"[GH Runner] Executing: {' '.join(cmd)}", flush=True)

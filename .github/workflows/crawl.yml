@@ -171,6 +171,17 @@ jobs:
           PYTHONUTF8: "1"
         run: python workflow/gh_crawl.py
 
+      - name: Upload lightweight JSON summary Artifact (for workflow/status.py)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-${{ matrix.batch }}-run-${{ github.run_id }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            crawler/${{ matrix.batch }}.json
+            upload/${{ matrix.batch }}.json
+
       - name: Upload crawler JSON & PDFs as Artifact
         if: always()
         uses: actions/upload-artifact@v4
