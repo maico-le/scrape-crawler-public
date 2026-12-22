@@ -274,7 +274,10 @@ def main() -> int:
         cmd.extend(["--upload-minio-live", "--delete-local-after-minio"])
         gh_run_id = (os.environ.get("GITHUB_RUN_ID") or "").strip()
         if gh_run_id:
-            cmd.extend(["--progress-minio-key", f"_gh_progress/{gh_run_id}/{batch_name}.json"])
+            cmd.extend([
+                "--progress-minio-key", f"_gh_progress/{gh_run_id}/{batch_name}.json",
+                "--live-json-minio-key", f"_gh_live/{gh_run_id}/{batch_name}.json",
+            ])
 
     try:
         print(f"[GH Runner] Executing: {' '.join(cmd)}", flush=True)
@@ -284,6 +287,22 @@ def main() -> int:
         uploaded_minio: int | None = None
         if _env_bool("UPLOAD_MINIO", True):
             uploaded_minio, _ = _upload_results_to_minio(batch_name)
+            # Cap nhat ban snapshot cuoi cung len _gh_live/<run_id>/<batch>.json
+            gh_run_id = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+            upload_json_final = ROOT_DIR / "upload" / f"{batch_name}.json"
+            if gh_run_id and upload_json_final.is_file():
+                try:
+                    s3 = _get_s3()
+                    bucket = (os.environ.get("MINIO_BUCKET") or "").strip()
+                    if bucket:
+                        s3.put_object(
+                            Bucket=bucket,
+                            Key=f"_gh_live/{gh_run_id}/{batch_name}.json",
+                            Body=upload_json_final.read_bytes(),
+                            ContentType="application/json",
+                        )
+                except Exception:
+                    pass
 
         _write_step_summary(batch_name, uploaded_minio=uploaded_minio)
 

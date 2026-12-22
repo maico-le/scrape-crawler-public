@@ -13380,6 +13380,7 @@ def run_one_url(url: str, out_dir: Path, enable_pmc: bool = True, enable_rg: boo
         saved, pdf_path, reason = process_entry(entry, out_dir, enable_pmc=enable_pmc, enable_rg=enable_rg,
                                                 force_rg=force_rg, enable_scholar=enable_scholar)
     finally:
+        _push_live_progress(force=True)
         if resolver is not None:
             resolver.close()
         close_shared_browsers()
@@ -13578,6 +13579,8 @@ def main():
                         help="Xoa file PDF tam tren dia sau khi da day MinIO thanh cong (dung cho GitHub Actions)")
     parser.add_argument("--progress-minio-key", type=str, default="",
                         help="Key JSON tien do live tren MinIO (vd: _gh_progress/<run_id>/<batch>.json) cho count_gh.py")
+    parser.add_argument("--live-json-minio-key", type=str, default="",
+                        help="Key snapshot JSON chi tiet tung bai tren MinIO (vd: _gh_live/<run_id>/<batch>.json) de lay giua chung")
     parser.add_argument("--captcha-test", action="store_true",
                         help="Test AI Captcha Agent giai reCAPTCHA Google Scholar roi thoat (dung them --headful de xem Chrome)")
     parser.add_argument("--headful", action="store_true",
@@ -14069,8 +14072,10 @@ def main():
     resolver = None
 
     progress_minio_key = (args.progress_minio_key or "").strip()
+    live_json_minio_key = (args.live_json_minio_key or "").strip()
     progress_minio_enabled = bool(
-        progress_minio_key and _live_minio_ep and _live_minio_ak and _live_minio_sk and _live_minio_bucket
+        (progress_minio_key or live_json_minio_key)
+        and _live_minio_ep and _live_minio_ak and _live_minio_sk and _live_minio_bucket
     )
     _progress_last_push = 0.0
 
@@ -14085,29 +14090,37 @@ def main():
         try:
             stem_p = input_files[0].stem
             rows_p = results_by_stem.get(stem_p, [])
-            p_ok = sum(1 for r in rows_p if str(r.get("status") or "").lower() == "success")
-            p_fail = sum(1 for r in rows_p if str(r.get("status") or "").lower() == "failed")
-            p_mok = sum(
-                1 for r in rows_p
-                if str(r.get("minio_status") or "").lower() == "success" and str(r.get("minio_url") or "").strip()
-            )
-            payload = {
-                "batch": stem_p,
-                "run_id": os.environ.get("GITHUB_RUN_ID", ""),
-                "total": len(to_process),
-                "ok": p_ok,
-                "fail": p_fail,
-                "crawled": p_ok + p_fail,
-                "minio_ok": p_mok,
-                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }
             s3 = _get_live_s3()
-            s3.put_object(
-                Bucket=_live_minio_bucket,
-                Key=progress_minio_key,
-                Body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                ContentType="application/json",
-            )
+            if progress_minio_key:
+                p_ok = sum(1 for r in rows_p if str(r.get("status") or "").lower() == "success")
+                p_fail = sum(1 for r in rows_p if str(r.get("status") or "").lower() == "failed")
+                p_mok = sum(
+                    1 for r in rows_p
+                    if str(r.get("minio_status") or "").lower() == "success" and str(r.get("minio_url") or "").strip()
+                )
+                payload = {
+                    "batch": stem_p,
+                    "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                    "total": len(to_process),
+                    "ok": p_ok,
+                    "fail": p_fail,
+                    "crawled": p_ok + p_fail,
+                    "minio_ok": p_mok,
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                s3.put_object(
+                    Bucket=_live_minio_bucket,
+                    Key=progress_minio_key,
+                    Body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    ContentType="application/json",
+                )
+            if live_json_minio_key and rows_p:
+                s3.put_object(
+                    Bucket=_live_minio_bucket,
+                    Key=live_json_minio_key,
+                    Body=json.dumps(rows_p, ensure_ascii=False).encode("utf-8"),
+                    ContentType="application/json",
+                )
         except Exception:
             pass
 
@@ -14419,6 +14432,7 @@ def main():
                 time.sleep(2)
 
     finally:
+        _push_live_progress(force=True)
         if resolver is not None:
             try:
                 resolver.close()
