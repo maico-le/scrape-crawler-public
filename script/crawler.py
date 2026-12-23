@@ -5044,6 +5044,17 @@ DOMAIN_BUILDERS = {
     "ejournals.epublishing.ekt.gr": ("ekt_gr", build_candidates_direct_pdf, True),
     "nvlvet.com.ua":             ("nvlvet", build_candidates_direct_pdf, True),
     "www.nvlvet.com.ua":         ("nvlvet", build_candidates_direct_pdf, True),
+    # ---- Batch 2 OA/Free-Archive verified in test/ (Atypon + Silverchair + HighWire) ----
+    "pnas.org":                  ("pnas", build_candidates_direct_pdf, True),
+    "www.pnas.org":              ("pnas", build_candidates_direct_pdf, True),
+    "apsjournals.apsnet.org":    ("apsnet", build_candidates_direct_pdf, True),
+    "www.physiology.org":        ("physiology", build_candidates_direct_pdf, True),
+    "journals.physiology.org":   ("physiology", build_candidates_direct_pdf, True),
+    "aacrjournals.org":          ("aacr", build_candidates_direct_pdf, True),
+    "connectsci.au":             ("connectsci", build_candidates_direct_pdf, True),
+    "www.connectsci.au":         ("connectsci", build_candidates_direct_pdf, True),
+    "genesdev.cshlp.org":        ("genesdev", build_candidates_direct_pdf, True),
+    "publications.ersnet.org":   ("ersnet", build_candidates_direct_pdf, True),
     # ---- Batch sheet_5: DSpace 7 repositories ----
     "aaltodoc.aalto.fi":       ("aalto", build_candidates_dspace7_api, False),
     "digital.library.adelaide.edu.au": ("adelaide", build_candidates_dspace7_api, False),
@@ -10778,24 +10789,6 @@ def wiley_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
                 break
             _click_cf_turnstile_bbox(page)
             time.sleep(2)
-        final_host = urlsplit(page.url).netloc or "onlinelibrary.wiley.com"
-        pdf_cands = list(dict.fromkeys([
-            f"https://{final_host}/doi/pdfdirect/{doi}?download=true",
-            f"https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true",
-            f"https://{final_host}/doi/pdf/{doi}",
-        ]))
-        for cand in pdf_cands:
-            try:
-                r = context.request.get(cand, timeout=20000, headers={"Referer": page.url})
-                bb = r.body() or b""
-                print(f"  [wiley] HTTP {r.status} | {len(bb)}B | {cand[:80]}", flush=True)
-                if r.status == 200 and is_valid_pdf(bb):
-                    return bb, cand, ""
-            except Exception:
-                pass
-            dl = _inpage_blob_download(page, cand, filename="wiley.pdf", fetch_timeout_ms=15000, log_prefix="wiley")
-            if dl and is_valid_pdf(dl):
-                return dl, cand, ""
         return None, None, "wiley: paywall or blocked"
     except Exception as exc:
         return None, None, f"wiley: {str(exc)[:60]}"
@@ -10876,6 +10869,238 @@ def cf_meta_ojs_download_fetch(entry: dict) -> tuple[bytes | None, str | None, s
         return None, None, "cf_meta_ojs: PDF download failed"
     except Exception as exc:
         return None, None, f"cf_meta_ojs: {str(exc)[:60]}"
+    finally:
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
+
+
+def atypon_oa_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
+    """Atypon Free Archive (pnas.org, apsjournals.apsnet.org, physiology.org):
+    giai CF tren landing page -> tai thang /doi/pdf/<doi> hoac /doi/pdfdirect/<doi>?download=true (bo qua /history/).
+    """
+    url = (entry.get("resolve_url") or "").strip()
+    doi = (entry.get("doi") or "").strip()
+    if not doi:
+        m = re.search(r"/doi/(?:full/|abs/|pdf/|pdfdirect/)?(10\.\d{4,9}/[^?#\s]+)", url, re.I)
+        if m:
+            doi = m.group(1).rstrip("/")
+    if not url:
+        return None, None, "atypon_oa: no URL"
+    context = None
+    try:
+        browser = get_shared_browser()
+        context = browser.new_context(no_viewport=True)
+        page = context.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+        for _ in range(12):
+            t = (page.title() or "").lower()
+            if t and not t.startswith("loading ") and not any(c in t for c in _CF_CHALLENGE_TITLES):
+                time.sleep(1.0)
+                break
+            _click_cf_turnstile_bbox(page)
+            time.sleep(2.0)
+
+        final_url = page.url or url
+        host = urlsplit(final_url).netloc or urlsplit(url).netloc
+        cands: list[str] = []
+        if doi:
+            cands.extend([
+                f"https://{host}/doi/pdf/{doi}",
+                f"https://{host}/doi/pdf/{doi}?download=true",
+                f"https://{host}/doi/pdfdirect/{doi}?download=true",
+            ])
+        dom_cands = page.evaluate("""() => {
+            const out = [];
+            const push = (u) => { if (u && typeof u === 'string' && !out.includes(u)) out.push(u); };
+            document.querySelectorAll('meta[name="citation_pdf_url"]').forEach(m => push(m.content));
+            document.querySelectorAll('a[href*="/doi/pdf"]').forEach(a => {
+                const h = a.href || '';
+                if (!h.toLowerCase().includes('/suppl/') && !h.toLowerCase().includes('/history/')) push(h);
+            });
+            return out;
+        }""") or []
+        for c in dom_cands:
+            full = urljoin(final_url, c)
+            if "/history/" not in full.lower() and "/suppl/" not in full.lower() and full not in cands:
+                cands.append(full)
+
+        for cand in cands[:4]:
+            try:
+                r = context.request.get(cand, timeout=25000, headers={"Referer": final_url})
+                bb = r.body() or b""
+                print(f"  [atypon_oa] HTTP {r.status} | {len(bb)}B | {cand[:80]}", flush=True)
+                if r.status == 200 and is_valid_pdf(bb):
+                    return bb, cand, ""
+            except Exception:
+                pass
+            dl = _inpage_blob_download(page, cand, filename="paper.pdf", fetch_timeout_ms=15000, log_prefix="atypon_oa")
+            if dl and is_valid_pdf(dl):
+                return dl, cand, ""
+        return None, None, "atypon_oa: paywall or blocked"
+    except Exception as exc:
+        return None, None, f"atypon_oa: {str(exc)[:60]}"
+    finally:
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
+
+
+def silverchair_oa_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
+    """Silverchair OA (aacrjournals.org, connectsci.au):
+    CHỈ chấp nhận citation_pdf_url hoặc link /article-pdf/ (tuyệt đối bỏ qua /DocumentLibrary/, Classifieds, Product_Safety).
+    """
+    url = (entry.get("resolve_url") or "").strip()
+    if not url:
+        return None, None, "silverchair_oa: no URL"
+    context = None
+    try:
+        browser = get_shared_browser()
+        context = browser.new_context(no_viewport=True)
+        page = context.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+        for _ in range(12):
+            t = (page.title() or "").lower()
+            if t and not t.startswith("loading ") and not any(c in t for c in _CF_CHALLENGE_TITLES):
+                time.sleep(1.0)
+                break
+            _click_cf_turnstile_bbox(page)
+            time.sleep(2.0)
+
+        final_url = page.url or url
+        cands = page.evaluate("""() => {
+            const out = [];
+            const push = (u) => {
+                if (!u || typeof u !== 'string') return;
+                const low = u.toLowerCase();
+                if (low.includes('documentlibrary') || low.includes('classified') || low.includes('product_safety') || low.includes('/suppl/')) return;
+                if (!out.includes(u)) out.push(u);
+            };
+            document.querySelectorAll('meta[name="citation_pdf_url"]').forEach(m => push(m.content));
+            document.querySelectorAll('a[href*="/article-pdf/"]').forEach(a => push(a.href));
+            return out;
+        }""") or []
+
+        if not cands:
+            return None, None, "silverchair_oa: no article-pdf link (paywall)"
+
+        for cand in [urljoin(final_url, c) for c in cands[:3]]:
+            try:
+                r = context.request.get(cand, timeout=25000, headers={"Referer": final_url})
+                bb = r.body() or b""
+                print(f"  [silverchair_oa] HTTP {r.status} | {len(bb)}B | {cand[:80]}", flush=True)
+                if r.status == 200 and is_valid_pdf(bb):
+                    return bb, cand, ""
+            except Exception:
+                pass
+            dl = _inpage_blob_download(page, cand, filename="paper.pdf", fetch_timeout_ms=15000, log_prefix="silverchair_oa")
+            if dl and is_valid_pdf(dl):
+                return dl, cand, ""
+        return None, None, "silverchair_oa: paywall or blocked"
+    except Exception as exc:
+        return None, None, f"silverchair_oa: {str(exc)[:60]}"
+    finally:
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
+
+
+def highwire_pdf_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
+    """HighWire / CSHLP / ERS (genesdev.cshlp.org, publications.ersnet.org):
+    landing -> citation_pdf_url (.full.pdf) -> ctx.request -> fallback page.goto + CF/PDF response intercept.
+    """
+    url = (entry.get("resolve_url") or "").strip()
+    if not url:
+        return None, None, "highwire: no URL"
+    context = None
+    try:
+        browser = get_shared_browser()
+        context = browser.new_context(no_viewport=True, accept_downloads=True)
+        page = context.new_page()
+        captured: dict[str, bytes | str] = {}
+
+        def _on_resp(resp):
+            try:
+                ct = (resp.headers.get("content-type") or "").lower()
+                if "application/pdf" in ct and resp.status == 200 and not captured.get("data"):
+                    bb = resp.body()
+                    if is_valid_pdf(bb):
+                        captured["data"] = bb
+                        captured["url"] = resp.url
+            except Exception:
+                pass
+
+        page.on("response", _on_resp)
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+        for _ in range(12):
+            if captured.get("data"):
+                return captured["data"], str(captured.get("url") or url), ""  # type: ignore[return-value]
+            t = (page.title() or "").lower()
+            if t and not t.startswith("loading ") and not any(c in t for c in _CF_CHALLENGE_TITLES):
+                time.sleep(1.0)
+                break
+            _click_cf_turnstile_bbox(page)
+            time.sleep(2.0)
+
+        final_url = page.url or url
+        cands = page.evaluate("""() => {
+            const out = [];
+            const push = (u) => { if (u && typeof u === 'string' && !out.includes(u)) out.push(u); };
+            document.querySelectorAll('meta[name="citation_pdf_url"]').forEach(m => push(m.content));
+            document.querySelectorAll('a[href*=".full.pdf"]').forEach(a => push(a.href));
+            return out;
+        }""") or []
+
+        if not cands:
+            return None, None, "highwire: no .full.pdf link"
+
+        cand0 = urljoin(final_url, cands[0])
+        try:
+            r = context.request.get(cand0, timeout=25000, headers={"Referer": final_url})
+            bb = r.body() or b""
+            print(f"  [highwire] ctx.req HTTP {r.status} | {len(bb)}B | {cand0[:80]}", flush=True)
+            if r.status == 200 and is_valid_pdf(bb):
+                return bb, cand0, ""
+        except Exception:
+            pass
+
+        # Fallback: navigate truc tiep toi .full.pdf (giai CF challenge rieng tren PDF / intercept stream)
+        try:
+            with page.expect_download(timeout=15000) as dl_info:
+                try:
+                    page.goto(cand0, wait_until="domcontentloaded", timeout=25000)
+                except Exception:
+                    pass
+            dl_path = dl_info.value.path()
+            if dl_path:
+                bb = Path(dl_path).read_bytes()
+                if is_valid_pdf(bb):
+                    return bb, cand0, ""
+        except Exception:
+            for _ in range(12):
+                if captured.get("data"):
+                    return captured["data"], cand0, ""  # type: ignore[return-value]
+                t2 = (page.title() or "").lower()
+                if any(c in t2 for c in _CF_CHALLENGE_TITLES):
+                    _click_cf_turnstile_bbox(page)
+                    time.sleep(2.0)
+                else:
+                    time.sleep(1.0)
+            if captured.get("data"):
+                return captured["data"], cand0, ""  # type: ignore[return-value]
+
+        return None, None, "highwire: PDF blocked or paywall"
+    except Exception as exc:
+        return None, None, f"highwire: {str(exc)[:60]}"
     finally:
         if context:
             try:
@@ -11901,6 +12126,15 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
     ):
         print(f"  -> {domain_key}: CloakBrowser CF -> citation_pdf_url / OJS download...")
         pdf_bytes, pdf_url, reason = cf_meta_ojs_download_fetch(entry)
+    elif domain_key in ("pnas.org", "www.pnas.org", "apsjournals.apsnet.org", "www.physiology.org", "journals.physiology.org"):
+        print(f"  -> {domain_key}: Atypon OA -> /doi/pdf/...")
+        pdf_bytes, pdf_url, reason = atypon_oa_download_fetch(entry)
+    elif domain_key in ("aacrjournals.org", "connectsci.au", "www.connectsci.au"):
+        print(f"  -> {domain_key}: Silverchair OA -> /article-pdf/...")
+        pdf_bytes, pdf_url, reason = silverchair_oa_download_fetch(entry)
+    elif domain_key in ("genesdev.cshlp.org", "publications.ersnet.org"):
+        print(f"  -> {domain_key}: HighWire -> .full.pdf (ctx.req + goto intercept)...")
+        pdf_bytes, pdf_url, reason = highwire_pdf_download_fetch(entry)
     elif domain_key in ("link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org"):
         print(f"  -> {domain_key}: CloakBrowser CF/challenge -> PDF response/request...")
         pdf_bytes, pdf_url, reason = cf_file_download_fetch(entry, candidates)
@@ -11940,7 +12174,7 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         print("  -> Sciendo / ReferenceGlobal: browser expect_download fallback...")
         pdf_bytes, pdf_url, reason = sciendo_download_fetch(entry)
 
-    if not is_valid_pdf(pdf_bytes) and "repo.nii.ac.jp" not in domain_key and domain_key not in ("art.torvergata.it", "hub.hku.hk", "link.springer.com", "mdpi.com", "academic.oup.com", "pjps.pk", "spgykj.com", "chndoi.org", "omicsonline.org", "preprints.org", "joavm.kazerun.iau.ir", "pmc.ncbi.nlm.nih.gov", "iris.unipa.it", "arts.units.it", "arpi.unipi.it", "uwspace.uwaterloo.ca", "research.tue.nl", "gupea.ub.gu.se", "mediatum.ub.tum.de", "theses.fr", "repository.rice.edu", "dukespace.lib.duke.edu", "zenodo.org", "macau.uni-kiel.de", "digitalcommons.wayne.edu", "scholarcommons.sc.edu", "publications.rwth-aachen.de", "www.vdu.lt", "orbit.dtu.dk", "nbn-resolving.org", "deepblue.lib.umich.edu", "hal.archives-ouvertes.fr", "hal.science", "ricerca.uniba.it", "library.ndsu.edu", "portal.findresearcher.sdu.dk", "research.rug.nl", "www.tdx.cat", "research.aalto.fi", "repositorio.unicamp.br", "s-space.snu.ac.kr", "digital.csic.es", "vet-erinar.vet.bg.ac.rs", "cer.ihtm.bg.ac.rs", "aspace.agrif.bg.ac.rs", "researchoutput.csu.edu.au", "research-information.bris.ac.uk", "scholars.cityu.edu.hk", "research.manchester.ac.uk", "research.ed.ac.uk", "www.research.ed.ac.uk", "papers.ssrn.com", "www.ssrn.com", "journals.sagepub.com", "sagepub.com", "onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com", "www.efsa.europa.eu", "efsa.europa.eu", "efsa.onlinelibrary.wiley.com", "chemrxiv.org", "www.chemrxiv.org", "www.scielo.cl", "scielo.cl", "smujo.id", "www.smujo.id", "ejournals.epublishing.ekt.gr", "nvlvet.com.ua", "www.nvlvet.com.ua", "link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org", "bmj.com", "bmjopen.bmj.com", "journal.csj.jp", "www.journal.csj.jp", "infoscience.epfl.ch", "sciencedirect.com", "www.sciencedirect.com", "tesidottorato.depositolegale.it", "openpub.fmach.it", "www.researchgate.net", "researchgate.net", "maxapress.com", "www.maxapress.com"):
+    if not is_valid_pdf(pdf_bytes) and "repo.nii.ac.jp" not in domain_key and domain_key not in ("art.torvergata.it", "hub.hku.hk", "link.springer.com", "mdpi.com", "academic.oup.com", "pjps.pk", "spgykj.com", "chndoi.org", "omicsonline.org", "preprints.org", "joavm.kazerun.iau.ir", "pmc.ncbi.nlm.nih.gov", "iris.unipa.it", "arts.units.it", "arpi.unipi.it", "uwspace.uwaterloo.ca", "research.tue.nl", "gupea.ub.gu.se", "mediatum.ub.tum.de", "theses.fr", "repository.rice.edu", "dukespace.lib.duke.edu", "zenodo.org", "macau.uni-kiel.de", "digitalcommons.wayne.edu", "scholarcommons.sc.edu", "publications.rwth-aachen.de", "www.vdu.lt", "orbit.dtu.dk", "nbn-resolving.org", "deepblue.lib.umich.edu", "hal.archives-ouvertes.fr", "hal.science", "ricerca.uniba.it", "library.ndsu.edu", "portal.findresearcher.sdu.dk", "research.rug.nl", "www.tdx.cat", "research.aalto.fi", "repositorio.unicamp.br", "s-space.snu.ac.kr", "digital.csic.es", "vet-erinar.vet.bg.ac.rs", "cer.ihtm.bg.ac.rs", "aspace.agrif.bg.ac.rs", "researchoutput.csu.edu.au", "research-information.bris.ac.uk", "scholars.cityu.edu.hk", "research.manchester.ac.uk", "research.ed.ac.uk", "www.research.ed.ac.uk", "papers.ssrn.com", "www.ssrn.com", "journals.sagepub.com", "sagepub.com", "onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com", "www.efsa.europa.eu", "efsa.europa.eu", "efsa.onlinelibrary.wiley.com", "chemrxiv.org", "www.chemrxiv.org", "www.scielo.cl", "scielo.cl", "smujo.id", "www.smujo.id", "ejournals.epublishing.ekt.gr", "nvlvet.com.ua", "www.nvlvet.com.ua", "pnas.org", "www.pnas.org", "apsjournals.apsnet.org", "www.physiology.org", "journals.physiology.org", "aacrjournals.org", "connectsci.au", "www.connectsci.au", "genesdev.cshlp.org", "publications.ersnet.org", "link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org", "bmj.com", "bmjopen.bmj.com", "journal.csj.jp", "www.journal.csj.jp", "infoscience.epfl.ch", "sciencedirect.com", "www.sciencedirect.com", "tesidottorato.depositolegale.it", "openpub.fmach.it", "www.researchgate.net", "researchgate.net", "maxapress.com", "www.maxapress.com"):
         if not skip_p1:
             print("  -> Phase 1 failed, switching to Phase 2 (cloakbrowser)...")
         pdf_bytes, pdf_url, reason = cloakbrowser_fetch(entry, candidates, proxy_url=proxy_url)
@@ -12132,6 +12366,12 @@ _SPECIAL_HANDLER_DOMAINS: set[str] = {
     "smujo.id", "www.smujo.id",
     "ejournals.epublishing.ekt.gr",
     "nvlvet.com.ua", "www.nvlvet.com.ua",
+    "pnas.org", "www.pnas.org",
+    "apsjournals.apsnet.org",
+    "www.physiology.org", "journals.physiology.org",
+    "aacrjournals.org",
+    "connectsci.au", "www.connectsci.au",
+    "genesdev.cshlp.org", "publications.ersnet.org",
     "link.aps.org", "journals.aps.org",
     "jamanetwork.com", "opg.optica.org",
     "journal.csj.jp", "www.journal.csj.jp",
