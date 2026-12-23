@@ -12355,6 +12355,27 @@ def entry_key(e: dict) -> str:
     return ""
 
 
+def _atomic_replace(src: Path | str, dst: Path | str, retries: int = 12, base_delay: float = 0.05) -> None:
+    """os.replace voi retry backoff cho Windows (tranh WinError 5/32 khi AV/indexer/watcher lock file)."""
+    src_str = str(src)
+    dst_str = str(dst)
+    try:
+        for attempt in range(retries):
+            try:
+                os.replace(src_str, dst_str)
+                return
+            except PermissionError:
+                if attempt == retries - 1:
+                    raise
+                time.sleep(min(base_delay * (1.5 ** attempt), 0.5))
+    except Exception:
+        try:
+            os.remove(src_str)
+        except OSError:
+            pass
+        raise
+
+
 def save_results(path: Path, results: list[dict], merge_on_disk: bool = False) -> list[dict]:
     """Atomic save: ghi vao file .tmp rieng theo pid/tid roi os.replace co retry sang file dich."""
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
