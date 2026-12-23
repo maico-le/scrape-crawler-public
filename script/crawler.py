@@ -5169,6 +5169,12 @@ DOMAIN_BUILDERS = {
     "www.connectsci.au":         ("connectsci", build_candidates_direct_pdf, True),
     "genesdev.cshlp.org":        ("genesdev", build_candidates_direct_pdf, True),
     "publications.ersnet.org":   ("ersnet", build_candidates_direct_pdf, True),
+    # ---- Batch 4 OA verified in test/ (SpringerOpen + bioRxiv/medRxiv) ----
+    "springeropen.com":          ("springeropen", build_candidates_direct_pdf, True),
+    "biorxiv.org":               ("biorxiv", build_candidates_direct_pdf, True),
+    "www.biorxiv.org":           ("biorxiv", build_candidates_direct_pdf, True),
+    "medrxiv.org":               ("medrxiv", build_candidates_direct_pdf, True),
+    "www.medrxiv.org":           ("medrxiv", build_candidates_direct_pdf, True),
     # ---- Batch sheet_5: DSpace 7 repositories ----
     "aaltodoc.aalto.fi":       ("aalto", build_candidates_dspace7_api, False),
     "digital.library.adelaide.edu.au": ("adelaide", build_candidates_dspace7_api, False),
@@ -10777,19 +10783,6 @@ def _ssrn_fetch(entry: dict) -> tuple[bytes | None, str, str]:
                         if is_valid_pdf(data):
                             print(f"  [ssrn] Downloaded PDF via direct Delivery.cfm: {len(data)/1024:.1f} KB")
                             return data, delivery_url, ""
-                except Exception as e_direct:
-                    print(f"  [ssrn] Attempt {attempt + 1}: direct Delivery.cfm failed: {str(e_direct)[:60]}")
-
-            if not dl_btn:
-                last_reason = "no_download_button"
-            else:
-                last_reason = "download_failed"
-
-        except Exception as exc:
-            print(f"  [ssrn] Attempt {attempt + 1} error: {str(exc)[:80]}")
-            last_reason = f"ssrn: {str(exc)[:50]}"
-        finally:
-            if context:
                 try:
                     context.close()
                 except Exception:
@@ -12125,8 +12118,8 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
     elif domain_key in ("hub.hku.hk", "hku.hk") or "hub.hku.hk" in netloc:
         print("  -> HKU Scholars Hub: using Cloudflare bypass & bitstream/DOI resolver...")
         pdf_bytes, pdf_url, reason = hku_download_fetch(entry)
-    elif domain_key in ("link.springer.com", "hub.hku.hk", "biomedcentral.com") or "biomedcentral.com" in domain_key:
-        print("  -> Springer / BioMed Central: using download event method...")
+    elif domain_key in ("link.springer.com", "hub.hku.hk", "biomedcentral.com", "springeropen.com") or "biomedcentral.com" in domain_key or "springeropen.com" in domain_key:
+        print("  -> Springer / BioMed Central / SpringerOpen: using download event method...")
         pdf_bytes, pdf_url, reason = springer_download_fetch(entry)
     elif domain_key == "mdpi.com":
         print("  -> MDPI: using download event method...")
@@ -12267,7 +12260,7 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
     elif domain_key in ("aacrjournals.org", "connectsci.au", "www.connectsci.au"):
         print(f"  -> {domain_key}: Silverchair OA -> /article-pdf/...")
         pdf_bytes, pdf_url, reason = silverchair_oa_download_fetch(entry)
-    elif domain_key in ("genesdev.cshlp.org", "publications.ersnet.org"):
+    elif domain_key in ("genesdev.cshlp.org", "publications.ersnet.org", "biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org"):
         print(f"  -> {domain_key}: HighWire -> .full.pdf (ctx.req + goto intercept)...")
         pdf_bytes, pdf_url, reason = highwire_pdf_download_fetch(entry)
     elif domain_key in ("link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org"):
@@ -12309,7 +12302,7 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         print("  -> Sciendo / ReferenceGlobal: browser expect_download fallback...")
         pdf_bytes, pdf_url, reason = sciendo_download_fetch(entry)
 
-    if not is_valid_pdf(pdf_bytes) and "repo.nii.ac.jp" not in domain_key and domain_key not in ("art.torvergata.it", "hub.hku.hk", "link.springer.com", "mdpi.com", "academic.oup.com", "pjps.pk", "spgykj.com", "chndoi.org", "omicsonline.org", "preprints.org", "joavm.kazerun.iau.ir", "pmc.ncbi.nlm.nih.gov", "iris.unipa.it", "arts.units.it", "arpi.unipi.it", "uwspace.uwaterloo.ca", "research.tue.nl", "gupea.ub.gu.se", "mediatum.ub.tum.de", "theses.fr", "repository.rice.edu", "dukespace.lib.duke.edu", "zenodo.org", "macau.uni-kiel.de", "digitalcommons.wayne.edu", "scholarcommons.sc.edu", "publications.rwth-aachen.de", "www.vdu.lt", "orbit.dtu.dk", "nbn-resolving.org", "deepblue.lib.umich.edu", "hal.archives-ouvertes.fr", "hal.science", "ricerca.uniba.it", "library.ndsu.edu", "portal.findresearcher.sdu.dk", "research.rug.nl", "www.tdx.cat", "research.aalto.fi", "repositorio.unicamp.br", "s-space.snu.ac.kr", "digital.csic.es", "vet-erinar.vet.bg.ac.rs", "cer.ihtm.bg.ac.rs", "aspace.agrif.bg.ac.rs", "researchoutput.csu.edu.au", "research-information.bris.ac.uk", "scholars.cityu.edu.hk", "research.manchester.ac.uk", "research.ed.ac.uk", "www.research.ed.ac.uk", "papers.ssrn.com", "www.ssrn.com", "journals.sagepub.com", "sagepub.com", "onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com", "www.efsa.europa.eu", "efsa.europa.eu", "efsa.onlinelibrary.wiley.com", "chemrxiv.org", "www.chemrxiv.org", "www.scielo.cl", "scielo.cl", "smujo.id", "www.smujo.id", "ejournals.epublishing.ekt.gr", "nvlvet.com.ua", "www.nvlvet.com.ua", "pnas.org", "www.pnas.org", "apsjournals.apsnet.org", "www.physiology.org", "journals.physiology.org", "aacrjournals.org", "connectsci.au", "www.connectsci.au", "genesdev.cshlp.org", "publications.ersnet.org", "link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org", "bmj.com", "bmjopen.bmj.com", "journal.csj.jp", "www.journal.csj.jp", "infoscience.epfl.ch", "sciencedirect.com", "www.sciencedirect.com", "tesidottorato.depositolegale.it", "openpub.fmach.it", "www.researchgate.net", "researchgate.net", "maxapress.com", "www.maxapress.com"):
+    if not is_valid_pdf(pdf_bytes) and "repo.nii.ac.jp" not in domain_key and domain_key not in ("art.torvergata.it", "hub.hku.hk", "link.springer.com", "mdpi.com", "academic.oup.com", "pjps.pk", "spgykj.com", "chndoi.org", "omicsonline.org", "preprints.org", "joavm.kazerun.iau.ir", "pmc.ncbi.nlm.nih.gov", "iris.unipa.it", "arts.units.it", "arpi.unipi.it", "uwspace.uwaterloo.ca", "research.tue.nl", "gupea.ub.gu.se", "mediatum.ub.tum.de", "theses.fr", "repository.rice.edu", "dukespace.lib.duke.edu", "zenodo.org", "macau.uni-kiel.de", "digitalcommons.wayne.edu", "scholarcommons.sc.edu", "publications.rwth-aachen.de", "www.vdu.lt", "orbit.dtu.dk", "nbn-resolving.org", "deepblue.lib.umich.edu", "hal.archives-ouvertes.fr", "hal.science", "ricerca.uniba.it", "library.ndsu.edu", "portal.findresearcher.sdu.dk", "research.rug.nl", "www.tdx.cat", "research.aalto.fi", "repositorio.unicamp.br", "s-space.snu.ac.kr", "digital.csic.es", "vet-erinar.vet.bg.ac.rs", "cer.ihtm.bg.ac.rs", "aspace.agrif.bg.ac.rs", "researchoutput.csu.edu.au", "research-information.bris.ac.uk", "scholars.cityu.edu.hk", "research.manchester.ac.uk", "research.ed.ac.uk", "www.research.ed.ac.uk", "papers.ssrn.com", "www.ssrn.com", "journals.sagepub.com", "sagepub.com", "onlinelibrary.wiley.com", "advanced.onlinelibrary.wiley.com", "www.efsa.europa.eu", "efsa.europa.eu", "efsa.onlinelibrary.wiley.com", "chemrxiv.org", "www.chemrxiv.org", "www.scielo.cl", "scielo.cl", "smujo.id", "www.smujo.id", "ejournals.epublishing.ekt.gr", "nvlvet.com.ua", "www.nvlvet.com.ua", "pnas.org", "www.pnas.org", "apsjournals.apsnet.org", "www.physiology.org", "journals.physiology.org", "aacrjournals.org", "connectsci.au", "www.connectsci.au", "genesdev.cshlp.org", "publications.ersnet.org", "springeropen.com", "biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org", "link.aps.org", "journals.aps.org", "jamanetwork.com", "opg.optica.org", "bmj.com", "bmjopen.bmj.com", "journal.csj.jp", "www.journal.csj.jp", "infoscience.epfl.ch", "sciencedirect.com", "www.sciencedirect.com", "tesidottorato.depositolegale.it", "openpub.fmach.it", "www.researchgate.net", "researchgate.net", "maxapress.com", "www.maxapress.com"):
         if not skip_p1:
             print("  -> Phase 1 failed, switching to Phase 2 (cloakbrowser)...")
         pdf_bytes, pdf_url, reason = cloakbrowser_fetch(entry, candidates, proxy_url=proxy_url)
@@ -12517,6 +12510,8 @@ _SPECIAL_HANDLER_DOMAINS: set[str] = {
     "aacrjournals.org",
     "connectsci.au", "www.connectsci.au",
     "genesdev.cshlp.org", "publications.ersnet.org",
+    "springeropen.com",
+    "biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org",
     "link.aps.org", "journals.aps.org",
     "jamanetwork.com", "opg.optica.org",
     "journal.csj.jp", "www.journal.csj.jp",
