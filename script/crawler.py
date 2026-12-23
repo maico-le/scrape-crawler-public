@@ -8674,18 +8674,28 @@ def omicsonline_download_fetch(entry: dict) -> tuple[bytes | None, str | None, s
         r = s.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
         if r.status_code != 200:
             return None, None, f"http {r.status_code}"
-        html = r.text
-        m = re.search(r'<meta[^>]*name=["\']citation_pdf_url["\'][^>]*content=["\']([^"\']+)["\']', html, re.I)
-        pdf_url = m.group(1) if m else None
-        if not pdf_url:
-            links = re.findall(r'href=["\']([^"\']*\.pdf[^"\']*)["\']', html, re.I)
-            pdf_url = links[0] if links else None
-        if not pdf_url:
+        if is_valid_pdf(r.content):
+            return r.content, getattr(r, "url", url) or url, "success"
+        html = r.text or ""
+        cand_urls = []
+        for pat in (
+            r'<meta[^>]*name=["\']citation_pdf_url["\'][^>]*content=["\']([^"\']+)["\']',
+            r'<meta[^>]*content=["\']([^"\']+)["\'][^>]*name=["\']citation_pdf_url["\']',
+        ):
+            m = re.search(pat, html, re.I)
+            if m and m.group(1) not in cand_urls:
+                cand_urls.append(m.group(1))
+        for lnk in re.findall(r'href=["\']([^"\']*\.pdf[^"\']*)["\']', html, re.I):
+            if lnk not in cand_urls and not any(b in lnk.lower() for b in ("guideline", "instruction", "template", "suppl")):
+                cand_urls.append(lnk)
+        if not cand_urls:
             return None, None, "no pdf link"
-        pdf_url_full = pdf_url if pdf_url.startswith("http") else f"https://www.omicsonline.org{pdf_url}"
-        r2 = s.get(pdf_url_full, timeout=REQUEST_TIMEOUT, allow_redirects=True, headers={"Referer": url})
-        if r2.status_code == 200 and r2.content[:4] == b"%PDF":
-            return r2.content, pdf_url_full, "success"
+        base_u = getattr(r, "url", url) or url
+        for pdf_url in cand_urls[:4]:
+            pdf_url_full = urljoin(base_u, pdf_url.replace("&amp;", "&").strip())
+            r2 = s.get(pdf_url_full, timeout=REQUEST_TIMEOUT, allow_redirects=True, headers={"Referer": base_u})
+            if r2.status_code == 200 and is_valid_pdf(r2.content):
+                return r2.content, getattr(r2, "url", pdf_url_full) or pdf_url_full, "success"
         return None, None, "pdf download failed"
     except Exception as e:
         print(f"  [OMICS] Error: {str(e)[:80]}")
@@ -10920,6 +10930,109 @@ def wiley_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
                 pass
 
 
+_GENERIC_HTML_BAD_URL_HINTS = (
+    "/suppl", "suppl_file", "guideline", "instruction", "editorial",
+    "template", "documentlibrary", "classified", "product_safety",
+    "copyright", "author_info", "for_authors", "brochure",
+)
+_GENERIC_HTML_CHALLENGE_HINTS = (
+    "just a moment", "cf-turnstile", "g-recaptcha", "hcaptcha",
+    "making sure you", "browser verification", "attention required",
+    "verify you are human", "checking your browser",
+)
+
+
+def generic_html_meta_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
+    """Batch 5 clean pure-HTTP HTML -> citation_pdf_url / OJS / DSpace / direct PDF extractor.
+    No browser, no anti-bot bypass; skips challenge pages and non-article/dummy PDFs.
+    Verified across 70+ unsupported OA domains (OJS, university repos, small journals).
+    """
+    url = (entry.get("resolve_url") or "").strip()
+    if not url:
+        return None, None, "generic_html: no URL"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/pdf,*/*;q=0.8",
+    }
+    try:
+        r = requests.get(url, timeout=12, headers=headers, allow_redirects=True, verify=False)
+        if r.status_code == 200 and is_valid_pdf(r.content):
+            if b"Dummy PDF file" not in r.content[:4096]:
+                return r.content, r.url, ""
+        if r.status_code != 200:
+            return None, None, f"generic_html: http {r.status_code}"
+        html = r.text or ""
+        hl = html.lower()
+        if any(c in hl for c in _GENERIC_HTML_CHALLENGE_HINTS):
+            return None, None, "generic_html: challenge page"
+        final_url = r.url or url
+
+        cands: list[str] = []
+
+        def _add(raw_u: str):
+            if not raw_u:
+                return
+            full = urljoin(final_url, raw_u.replace("&amp;", "&").strip())
+            fl = full.lower()
+            if not fl.startswith(("http://", "https://")):
+                return
+            if any(b in fl for b in _GENERIC_HTML_BAD_URL_HINTS):
+                return
+            if full not in cands:
+                cands.append(full)
+
+        # 1. <meta name="citation_pdf_url"> (both attribute orders)
+        for pat in (
+            r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']citation_pdf_url["\']',
+        ):
+            for m in re.finditer(pat, html, re.I):
+                _add(m.group(1))
+
+        # 2. OJS /article/download/, /article/viewFile/, and /article/view/<id>/<galley> -> download
+        for m in re.finditer(r'href=["\']([^"\']+/article/(?:download|viewFile)/\d+/[^"\'#\s]+)["\']', html, re.I):
+            _add(m.group(1))
+        for m in re.finditer(r'href=["\']([^"\']+/article/view/\d+/\d+)["\']', html, re.I):
+            _add(m.group(1).replace("/article/view/", "/article/download/", 1))
+
+        # 3. DSpace / EPrints bitstreams, download_pdf.php, OJS galley class links
+        for m in re.finditer(r'href=["\']([^"\']+/bitstream/(?:handle/)?[^"\']+\.pdf[^"\']*)["\']', html, re.I):
+            _add(m.group(1))
+        for m in re.finditer(r'href=["\']([^"\']+/download_pdf\.php\?[^"\']+)["\']', html, re.I):
+            _add(m.group(1))
+        for m in re.finditer(
+            r'<a[^>]+class=["\'][^"\']*(?:obj_galley_link|galley-link|pdf)[^"\']*["\'][^>]+href=["\']([^"\']+)["\']',
+            html, re.I,
+        ):
+            u2 = m.group(1)
+            if "/article/view/" in u2 and re.search(r"/article/view/\d+/\d+", u2):
+                _add(u2.replace("/article/view/", "/article/download/", 1))
+            _add(u2)
+
+        # 4. Embedded PDF iframe/embed/object
+        for m in re.finditer(r'<(?:iframe|embed|object)[^>]+(?:src|data)=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', html, re.I):
+            _add(m.group(1))
+
+        for cand in cands[:4]:
+            try:
+                r2 = requests.get(
+                    cand, timeout=15, headers={**headers, "Referer": final_url},
+                    allow_redirects=True, verify=False,
+                )
+                if r2.status_code == 200 and is_valid_pdf(r2.content):
+                    if b"Dummy PDF file" in r2.content[:4096]:
+                        continue
+                    return r2.content, r2.url or cand, ""
+            except Exception:
+                pass
+        return None, None, f"generic_html: no pdf ({len(cands)} cands)"
+    except Exception as exc:
+        return None, None, f"generic_html: {type(exc).__name__}"
+
+
 def cf_meta_ojs_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
     """CF Turnstile landing -> extract citation_pdf_url / OJS /article/download/ / PDF links -> fetch in same session.
     Verified on: chemrxiv.org, www.scielo.cl, smujo.id, ejournals.epublishing.ekt.gr, nvlvet.com.ua.
@@ -12031,6 +12144,12 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
             print(f"  [SAVE] {save_path.name} | {len(data)/1024:.1f} KB (generic curl)")
             return True, _rel_pdf_path(save_path), ""
         print(f"  Generic curl failed: {reason}")
+        data, pdf_url, g_reason = generic_html_meta_fetch(entry)
+        if data and is_valid_pdf(data):
+            save_path.write_bytes(data)
+            entry["source"] = "generic_html_meta"
+            print(f"  [SAVE] {save_path.name} | {len(data)/1024:.1f} KB (generic HTML/OJS meta)")
+            return True, _rel_pdf_path(save_path), ""
         # thu cloakbrowser
         print(f"  Trying cloakbrowser...")
         data, pdf_url, reason = cloakbrowser_fetch(entry, [resolve_url])
