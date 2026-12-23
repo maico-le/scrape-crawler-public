@@ -10783,6 +10783,19 @@ def _ssrn_fetch(entry: dict) -> tuple[bytes | None, str, str]:
                         if is_valid_pdf(data):
                             print(f"  [ssrn] Downloaded PDF via direct Delivery.cfm: {len(data)/1024:.1f} KB")
                             return data, delivery_url, ""
+                except Exception as e_direct:
+                    print(f"  [ssrn] Attempt {attempt + 1}: direct Delivery.cfm failed: {str(e_direct)[:60]}")
+
+            if not dl_btn:
+                last_reason = "no_download_button"
+            else:
+                last_reason = "download_failed"
+
+        except Exception as exc:
+            print(f"  [ssrn] Attempt {attempt + 1} error: {str(exc)[:80]}")
+            last_reason = f"ssrn: {str(exc)[:50]}"
+        finally:
+            if context:
                 try:
                     context.close()
                 except Exception:
