@@ -10959,18 +10959,44 @@ def generic_html_meta_fetch(entry: dict) -> tuple[bytes | None, str | None, str]
         ),
         "Accept": "text/html,application/xhtml+xml,application/pdf,*/*;q=0.8",
     }
+    sess = None
     try:
-        r = requests.get(url, timeout=12, headers=headers, allow_redirects=True, verify=False)
+        try:
+            sess = create_curl_session()
+            use_cffi = True
+        except Exception:
+            sess = requests.Session()
+            sess.max_redirects = 10
+            use_cffi = False
+
+        def _get(u: str, timeout_s: int, ref: str | None = None):
+            hdrs = dict(headers)
+            if ref:
+                hdrs["Referer"] = ref
+            if use_cffi:
+                return sess.get(u, timeout=timeout_s, headers=hdrs, allow_redirects=True, verify=False, max_redirects=10)
+            return sess.get(u, timeout=timeout_s, headers=hdrs, allow_redirects=True, verify=False)
+
+        try:
+            r = _get(url, 12)
+        except Exception:
+            if use_cffi:
+                sess = requests.Session()
+                sess.max_redirects = 10
+                use_cffi = False
+                r = _get(url, 12)
+            else:
+                raise
         if r.status_code == 200 and is_valid_pdf(r.content):
             if b"Dummy PDF file" not in r.content[:4096]:
-                return r.content, r.url, ""
+                return r.content, getattr(r, "url", url) or url, ""
         if r.status_code != 200:
             return None, None, f"generic_html: http {r.status_code}"
         html = r.text or ""
         hl = html.lower()
         if any(c in hl for c in _GENERIC_HTML_CHALLENGE_HINTS):
             return None, None, "generic_html: challenge page"
-        final_url = r.url or url
+        final_url = getattr(r, "url", url) or url
 
         cands: list[str] = []
 
@@ -10994,14 +11020,16 @@ def generic_html_meta_fetch(entry: dict) -> tuple[bytes | None, str | None, str]
             for m in re.finditer(pat, html, re.I):
                 _add(m.group(1))
 
-        # 2. OJS /article/download/, /article/viewFile/, and /article/view/<id>/<galley> -> download
-        for m in re.finditer(r'href=["\']([^"\']+/article/(?:download|viewFile)/\d+/[^"\'#\s]+)["\']', html, re.I):
+        # 2. OJS /article/download/, /article/viewFile/, and /article/view/<id>/<galley> -> download (numeric or alphanumeric IDs)
+        for m in re.finditer(r'href=["\']([^"\']+/article/(?:download|viewFile)/[^/"\'#\s]+/[^"\'#\s]+)["\']', html, re.I):
             _add(m.group(1))
-        for m in re.finditer(r'href=["\']([^"\']+/article/view/\d+/\d+)["\']', html, re.I):
+        for m in re.finditer(r'href=["\']([^"\']+/article/view/[^/"\'#\s]+/\d+)["\']', html, re.I):
             _add(m.group(1).replace("/article/view/", "/article/download/", 1))
 
-        # 3. DSpace / EPrints bitstreams, download_pdf.php, OJS galley class links
+        # 3. DSpace / EPrints bitstreams, HighWire .full.pdf, download_pdf.php, OJS galley class links
         for m in re.finditer(r'href=["\']([^"\']+/bitstream/(?:handle/)?[^"\']+\.pdf[^"\']*)["\']', html, re.I):
+            _add(m.group(1))
+        for m in re.finditer(r'href=["\']([^"\']+\.full\.pdf(?:\?[^"\']*)?)["\']', html, re.I):
             _add(m.group(1))
         for m in re.finditer(r'href=["\']([^"\']+/download_pdf\.php\?[^"\']+)["\']', html, re.I):
             _add(m.group(1))
@@ -11010,7 +11038,7 @@ def generic_html_meta_fetch(entry: dict) -> tuple[bytes | None, str | None, str]
             html, re.I,
         ):
             u2 = m.group(1)
-            if "/article/view/" in u2 and re.search(r"/article/view/\d+/\d+", u2):
+            if "/article/view/" in u2 and re.search(r"/article/view/[^/]+/\d+", u2):
                 _add(u2.replace("/article/view/", "/article/download/", 1))
             _add(u2)
 
@@ -11046,19 +11074,22 @@ def generic_html_meta_fetch(entry: dict) -> tuple[bytes | None, str | None, str]
 
         for cand in cands[:6]:
             try:
-                r2 = requests.get(
-                    cand, timeout=15, headers={**headers, "Referer": final_url},
-                    allow_redirects=True, verify=False,
-                )
+                r2 = _get(cand, 15, ref=final_url)
                 if r2.status_code == 200 and is_valid_pdf(r2.content):
                     if b"Dummy PDF file" in r2.content[:4096]:
                         continue
-                    return r2.content, r2.url or cand, ""
+                    return r2.content, getattr(r2, "url", cand) or cand, ""
             except Exception:
                 pass
         return None, None, f"generic_html: no pdf ({len(cands)} cands)"
     except Exception as exc:
         return None, None, f"generic_html: {type(exc).__name__}"
+    finally:
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 def cf_meta_ojs_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
