@@ -10933,7 +10933,9 @@ def wiley_download_fetch(entry: dict) -> tuple[bytes | None, str | None, str]:
 _GENERIC_HTML_BAD_URL_HINTS = (
     "/suppl", "suppl_file", "guideline", "instruction", "editorial",
     "template", "documentlibrary", "classified", "product_safety",
-    "copyright", "author_info", "for_authors", "brochure",
+    "copyright", "author_info", "for_authors", "brochure", "license",
+    "privacy", "terms", "ethics", "policy", "reviewers", "checklist",
+    "poster", "flyer", "catalog", "manual", "form", "cover",
 )
 _GENERIC_HTML_CHALLENGE_HINTS = (
     "just a moment", "cf-turnstile", "g-recaptcha", "hcaptcha",
@@ -11012,11 +11014,37 @@ def generic_html_meta_fetch(entry: dict) -> tuple[bytes | None, str | None, str]
                 _add(u2.replace("/article/view/", "/article/download/", 1))
             _add(u2)
 
-        # 4. Embedded PDF iframe/embed/object
+        # 4. Embedded PDF iframe/embed/object & <link type="application/pdf">
         for m in re.finditer(r'<(?:iframe|embed|object)[^>]+(?:src|data)=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', html, re.I):
             _add(m.group(1))
+        for pat in (
+            r'<link[^>]+type=["\']application/pdf["\'][^>]+href=["\']([^"\']+)["\']',
+            r'<link[^>]+href=["\']([^"\']+)["\'][^>]+type=["\']application/pdf["\']',
+        ):
+            for m in re.finditer(pat, html, re.I):
+                _add(m.group(1))
 
-        for cand in cands[:4]:
+        # 5. Batch 6 broader explicit PDF / download anchor & data-pdf-url patterns
+        _pdf_href_kws = (
+            ".pdf", "/pdf/", "getpdf", "viewpdf", "downloadpdf", "pdf_download",
+            "fulltext/pdf", "action=pdf", "type=pdf", "format=pdf", "download_file",
+            "filedownload", "download.php", "downloadfile", "downloadarticle", "create_pdf",
+        )
+        for m in re.finditer(r'<a\b[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html, re.I | re.S):
+            href = m.group(1)
+            hl_u = href.lower()
+            if any(hl_u.endswith(ext) for ext in (".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".xml", ".zip")):
+                continue
+            inner_l = re.sub(r"<[^>]+>", " ", m.group(2)).strip().lower()
+            if any(k in hl_u for k in _pdf_href_kws):
+                _add(href)
+            elif len(inner_l) < 40 and ("pdf" in inner_l or "full text" in inner_l or "fulltext" in inner_l or "download" in inner_l):
+                if any(k in hl_u for k in ("pdf", "download", "file", "full", "article", "view", "get", "content")):
+                    _add(href)
+        for m in re.finditer(r'(?:data-pdf-url|data-pdf|pdfUrl|pdf_url)["\']?\s*[:=]\s*["\']([^"\']+)["\']', html, re.I):
+            _add(m.group(1))
+
+        for cand in cands[:6]:
             try:
                 r2 = requests.get(
                     cand, timeout=15, headers={**headers, "Referer": final_url},
