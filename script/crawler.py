@@ -1462,6 +1462,120 @@ def build_candidates_unist(entry: dict) -> list[str]:
         return []
 
 
+def query_oa_pdf_urls(doi: str) -> tuple[str | None, list[str]]:
+    """Tra cuu Unpaywall + OpenAlex API (100% OA chinh chu, mien phi, pure HTTP) theo DOI.
+    Tra ve (pmc_url | None, list_pdf_urls) — uu tien repository (kho dai hoc, arXiv, HAL, EuropePMC) truoc.
+    """
+    doi_clean = (doi or "").strip()
+    if not doi_clean:
+        return None, []
+    pmc_url: str | None = None
+    repo_pdfs: list[str] = []
+    other_pdfs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(u: str, is_repo: bool) -> None:
+        u = (u or "").strip()
+        if not u or not u.startswith("http") or u in seen:
+            return
+        seen.add(u)
+        if is_repo:
+            repo_pdfs.append(u)
+        else:
+            other_pdfs.append(u)
+
+    # 1. Unpaywall API
+    try:
+        r = cffi_requests.get(
+            f"https://api.unpaywall.org/v2/{doi_clean}",
+            params={"email": "tuanmai@example.org"},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            data = r.json() or {}
+            best = data.get("best_oa_location") or {}
+            if best:
+                _add(best.get("url_for_pdf") or "", best.get("host_type") == "repository")
+            for loc in data.get("oa_locations") or []:
+                is_rep = loc.get("host_type") == "repository"
+                pdf_u = (loc.get("url_for_pdf") or "").strip()
+                if pdf_u:
+                    _add(pdf_u, is_rep)
+                if not pmc_url and is_rep:
+                    pmh = (loc.get("pmh_id") or "")
+                    landing = (loc.get("url_for_landing_page") or loc.get("url") or "")
+                    for text_src in (pmh, landing, pdf_u):
+                        m = re.search(r"pubmedcentral\.nih\.gov:(\d+)", text_src, re.I)
+                        if m:
+                            pmc_url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{m.group(1)}/"
+                            break
+                        m = re.search(r"(?:pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pmc|europepmc\.org)/(?:articles|article)/(?:PMC)?(\d+)", text_src, re.I)
+                        if m:
+                            pmc_url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{m.group(1)}/"
+                            break
+    except Exception:
+        pass
+
+    # 2. OpenAlex API (chi goi neu Unpaywall chua co link PDF)
+    if not repo_pdfs and not other_pdfs:
+        try:
+            r = cffi_requests.get(
+                f"https://api.openalex.org/works/https://doi.org/{doi_clean}",
+                params={"select": "best_oa_location,locations"},
+                timeout=6,
+            )
+            if r.status_code == 200:
+                data = r.json() or {}
+                best = data.get("best_oa_location") or {}
+                if best:
+                    src_type = ((best.get("source") or {}).get("type") or "").lower()
+                    _add(best.get("pdf_url") or "", src_type == "repository")
+                for loc in data.get("locations") or []:
+                    src_type = ((loc.get("source") or {}).get("type") or "").lower()
+                    _add(loc.get("pdf_url") or "", src_type == "repository")
+        except Exception:
+            pass
+
+    return pmc_url, (repo_pdfs + other_pdfs)
+
+
+def oa_api_download_fetch(entry: dict, skip_host: str = "") -> tuple[bytes | None, str | None, str]:
+    """Thu tai PDF Open Access truc tiep tu Unpaywall + OpenAlex (pure curl, <1.5s, khong mo browser)."""
+    if entry.get("_oa_api_checked"):
+        pdf_urls = list(entry.get("_oa_pdf_urls") or [])
+    else:
+        doi = (entry.get("doi") or "").strip()
+        if not doi:
+            url = (entry.get("resolve_url") or entry.get("url") or "").strip()
+            m_doi = re.search(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", url)
+            if m_doi:
+                doi = m_doi.group(0).rstrip(".,;")
+        entry["_oa_api_checked"] = True
+        if not doi:
+            return None, None, "OA API: no DOI"
+        pmc_u, pdf_urls = query_oa_pdf_urls(doi)
+        if pmc_u and not entry.get("_pmc_url"):
+            entry["_pmc_url"] = pmc_u
+        entry["_oa_pdf_urls"] = pdf_urls
+
+    if not pdf_urls:
+        return None, None, "OA API: no OA PDF URL"
+
+    skip_low = (skip_host or "").lower()
+    for pu in pdf_urls[:5]:
+        pu_host = (urlsplit(pu).netloc or "").lower()
+        if skip_low and pu_host == skip_low:
+            continue
+        try:
+            r = cffi_requests.get(pu, impersonate="chrome131", timeout=12, allow_redirects=True)
+            if r.status_code == 200 and is_valid_pdf(r.content):
+                print(f"  [OA API] HTTP 200 | {len(r.content)/1024:.1f} KB | {pu[:85]}", flush=True)
+                return r.content, pu, ""
+        except Exception:
+            continue
+    return None, None, "OA API: OA PDF download failed"
+
+
 def query_unpaywall_pmc(doi: str) -> str | None:
     """Unpaywall API -> URL PMC neu co (best_oa_location host la pubmedcentral/ncbi).
     Tra ve URL PMC dang https://pmc.ncbi.nlm.nih.gov/articles/PMC<id>/ hoac None."""
@@ -11823,6 +11937,12 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
     if resolve_url and is_doi_url(resolve_url):
         if not doi:
             return False, "", "resolve_url is doi.org but no DOI"
+        oa_b, oa_u, _ = oa_api_download_fetch(entry)
+        if oa_b and is_valid_pdf(oa_b):
+            save_path.write_bytes(oa_b)
+            entry["source"] = "oa_api"
+            print(f"  [SAVE] {save_path.name} | {len(oa_b)/1024:.1f} KB (Unpaywall/OpenAlex OA)")
+            return True, _rel_pdf_path(save_path), ""
         if enable_pmc and (entry.get("title") or doi):
             print("  -> resolve_url is doi.org, trying PMC (tier truoc RG)...")
             p_bytes, p_url, p_reason = pmc_search_download_fetch(entry)
@@ -11869,6 +11989,7 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         print(f"  -> Search-only domain: {host}; skipping domain scraper, using search fallbacks...")
         reason = f"{host}: no enabled search fallback returned a PDF"
         tiers = [
+            ("Unpaywall/OpenAlex OA", "oa_api", bool(doi), lambda e: oa_api_download_fetch(e, skip_host=host)),
             ("PMC", "pmc", enable_pmc and bool(entry.get("title") or doi), pmc_search_download_fetch),
             ("ResearchGate", "researchgate", enable_rg and not force_rg and bool(entry.get("title")), researchgate_download_fetch),
         ]
@@ -11913,6 +12034,13 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
             print(f"  [SAVE] {save_path.name} | {len(data)/1024:.1f} KB (generic cloakbrowser)")
             return True, _rel_pdf_path(save_path), ""
         print(f"  Cloakbrowser failed: {reason}")
+        if doi:
+            oa_b, oa_u, _ = oa_api_download_fetch(entry, skip_host=netloc)
+            if oa_b and is_valid_pdf(oa_b):
+                save_path.write_bytes(oa_b)
+                entry["source"] = "oa_api"
+                print(f"  [SAVE] {save_path.name} | {len(oa_b)/1024:.1f} KB (Unpaywall/OpenAlex OA)")
+                return True, _rel_pdf_path(save_path), ""
         if enable_pmc and (entry.get("title") or doi):
             print("  Trying PMC (tier truoc RG)...")
             p_bytes, p_url, p_reason = pmc_search_download_fetch(entry)
@@ -11942,6 +12070,13 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         "tandfonline.com", "www.tandfonline.com",
         "journals.sagepub.com", "sagepub.com",
     )
+    if is_pmc_first and doi:
+        oa_b, oa_u, _ = oa_api_download_fetch(entry, skip_host=netloc)
+        if oa_b and is_valid_pdf(oa_b):
+            save_path.write_bytes(oa_b)
+            entry["source"] = "oa_api"
+            print(f"  [SAVE] {save_path.name} | {len(oa_b)/1024:.1f} KB (Unpaywall/OpenAlex OA)")
+            return True, _rel_pdf_path(save_path), ""
     if is_pmc_first and enable_pmc:
         print(f"  -> {domain_key}: trying fast PMC tier before domain browser...")
         pmc_api_checked = True
@@ -12178,6 +12313,16 @@ def process_entry(entry: dict, out_dir: Path, enable_pmc: bool = True, enable_rg
         if not skip_p1:
             print("  -> Phase 1 failed, switching to Phase 2 (cloakbrowser)...")
         pdf_bytes, pdf_url, reason = cloakbrowser_fetch(entry, candidates, proxy_url=proxy_url)
+
+    # Phase 2.5: Unpaywall + OpenAlex OA repository fallback (pure curl <1.5s, khong mo browser)
+    if not is_valid_pdf(pdf_bytes) and doi and not entry.get("_oa_api_checked"):
+        oa_b, oa_u, _ = oa_api_download_fetch(entry, skip_host=netloc)
+        if oa_b and is_valid_pdf(oa_b):
+            pdf_bytes = oa_b
+            pdf_url = oa_u or ""
+            reason = ""
+            entry["source"] = "oa_api"
+            print("  [OA API] Downloaded from Unpaywall/OpenAlex OA repository!")
 
     # Phase 3: PMC fallback tier (truoc RG tier)
     if not is_valid_pdf(pdf_bytes) and enable_pmc and (entry.get("title") or doi) and (not pmc_api_checked or ENABLE_PMC_BROWSER):
